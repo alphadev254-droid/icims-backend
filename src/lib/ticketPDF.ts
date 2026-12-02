@@ -2,6 +2,7 @@
 // Install: npm install puppeteer
 
 import puppeteer, { type Browser } from 'puppeteer';
+import { toDataURL } from 'qrcode';
 
 let browserPromise: Promise<Browser> | null = null;
 
@@ -37,6 +38,12 @@ export async function generateTicketPDF(ticketData: {
   amount: number;
   currency: string;
 }): Promise<Buffer> {
+  // The event attendance scanner accepts this payload and validates the ticket server-side.
+  const qrImage = await toDataURL(`event-ticket:${encodeURIComponent(ticketData.ticketNumber)}`, {
+    errorCorrectionLevel: 'M',
+    margin: 4,
+    width: 360,
+  });
   const html = `
 <!DOCTYPE html>
 <html>
@@ -48,7 +55,7 @@ export async function generateTicketPDF(ticketData: {
     .header { background: linear-gradient(135deg, #1e3a8a 0%, #3b82f6 100%); color: white; padding: 30px; text-align: center; border-bottom: 4px solid #d4a574; }
     .header h1 { font-size: 28px; margin-bottom: 8px; }
     .header p { font-size: 16px; opacity: 0.9; }
-    .content { padding: 40px; }
+    .content { padding: 24px 40px; }
     .ticket-number { background: #f3f4f6; padding: 20px; border-radius: 8px; text-align: center; margin: 20px 0; border: 2px dashed #d4a574; }
     .ticket-number h2 { color: #1e3a8a; font-size: 32px; letter-spacing: 2px; }
     .ticket-number p { color: #6b7280; font-size: 14px; margin-top: 8px; }
@@ -56,7 +63,9 @@ export async function generateTicketPDF(ticketData: {
     .detail-row { display: flex; justify-content: space-between; padding: 12px 0; border-bottom: 1px solid #e5e7eb; }
     .detail-label { color: #6b7280; font-weight: 600; }
     .detail-value { color: #111827; font-weight: 500; }
-    .qr-placeholder { text-align: center; padding: 20px; background: #f9fafb; border-radius: 8px; margin: 20px 0; }
+    .ticket-qr { text-align: center; padding: 12px; background: #f9fafb; border-radius: 8px; margin: 16px 0; break-inside: avoid; }
+    .ticket-qr img { display: block; width: 144px; height: 144px; margin: 0 auto 8px; }
+    .ticket-qr p { color: #374151; font-size: 14px; }
     .footer { background: #f9fafb; padding: 20px; text-align: center; color: #6b7280; font-size: 12px; border-top: 1px solid #e5e7eb; }
   </style>
 </head>
@@ -93,8 +102,9 @@ export async function generateTicketPDF(ticketData: {
         </div>
       </div>
       
-      <div class="qr-placeholder">
-        <p style="color: #6b7280;">Present this ticket at the event entrance</p>
+      <div class="ticket-qr">
+        <img src="${qrImage}" alt="Event ticket QR code" />
+        <p>Show this QR code at the entrance for check-in.</p>
       </div>
     </div>
     <div class="footer">
@@ -109,7 +119,7 @@ export async function generateTicketPDF(ticketData: {
   const browser = await getBrowser();
   const page = await browser.newPage();
   try {
-    await page.setContent(html, { waitUntil: 'domcontentloaded' });
+    await page.setContent(html, { waitUntil: 'load' });
     const pdfBuffer = await page.pdf({ format: 'A4', printBackground: true });
     return Buffer.from(pdfBuffer);
   } finally {

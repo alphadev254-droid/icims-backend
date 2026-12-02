@@ -37,6 +37,7 @@ const schema = z.object({
   churchId: z.string().optional(),
   visitors: z.array(visitorSchema).optional(),
 });
+const createAttendanceSchema = schema.extend({ ticketRosterOnly: z.literal(true).optional() });
 
 const qrSettingsSchema = z.object({
   digitalCheckInEnabled: z.boolean().optional(),
@@ -781,13 +782,17 @@ export async function createAttendance(req: Request, res: Response): Promise<voi
     return;
   }
   
-  const parsed = schema.safeParse(req.body);
+  const parsed = createAttendanceSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ success: false, message: parsed.error.errors[0].message });
     return;
   }
 
-  const { churchId: requestedChurchId, eventId, serviceId, visitors, ...data } = parsed.data;
+  const { churchId: requestedChurchId, eventId, serviceId, visitors, ticketRosterOnly, ...data } = parsed.data;
+  if (ticketRosterOnly && (!eventId || serviceId)) {
+    res.status(400).json({ success: false, message: 'Select an event to save ticket attendance.' });
+    return;
+  }
   if (serviceId && eventId) {
     res.status(400).json({ success: false, message: 'Choose a service or an event' });
     return;
@@ -859,6 +864,21 @@ export async function createAttendance(req: Request, res: Response): Promise<voi
     const existing = await prisma.attendance.findFirst({
       where: { eventId },
     });
+
+    if (ticketRosterOnly) {
+      data.totalAttendees = await prisma.eventTicket.count({ where: { eventId, attended: true, status: { not: 'cancelled' } } });
+      if (existing) {
+        data.totalAttendees += await prisma.attendanceParticipant.count({
+          where: { attendanceId: existing.id, eventTicketId: null },
+        });
+        const updated = await prisma.attendance.update({
+          where: { id: existing.id },
+          data: { totalAttendees: data.totalAttendees },
+        });
+        res.json({ success: true, data: updated, updated: true });
+        return;
+      }
+    }
 
     if (existing) {
       const updated = await prisma.attendance.update({

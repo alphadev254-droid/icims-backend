@@ -1328,6 +1328,7 @@ export async function getEventTickets(req: Request, res: Response): Promise<void
       guestName: true,
       guestEmail: true,
       guestPhone: true,
+      _count: { select: { attendanceParticipants: true } },
       church: { select: { id: true, name: true } },
       user: { select: { id: true, firstName: true, lastName: true, email: true } },
       transaction: { select: { amount: true, baseAmount: true, currency: true, paymentMethod: true } },
@@ -1346,14 +1347,28 @@ export async function markAttendance(req: Request, res: Response): Promise<void>
     return;
   }
 
-  const ticket = await prisma.eventTicket.update({
-    where: { id: ticketId },
+  const updated = await prisma.eventTicket.updateMany({
+    where: {
+      id: ticketId,
+      status: { not: 'cancelled' },
+      attendanceParticipants: { none: {} },
+    },
     data: {
       attended,
       attendedAt: attended ? new Date() : null,
     },
   });
 
+  if (!updated.count) {
+    const exists = await prisma.eventTicket.findUnique({ where: { id: ticketId }, select: { id: true } });
+    res.status(exists ? 409 : 404).json({
+      success: false,
+      message: exists ? 'Cancelled or scanned tickets cannot be changed using manual attendance.' : 'Ticket not found',
+    });
+    return;
+  }
+
+  const ticket = await prisma.eventTicket.findUnique({ where: { id: ticketId } });
   res.json({ success: true, data: ticket });
 }
 

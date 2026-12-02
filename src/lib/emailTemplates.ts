@@ -418,9 +418,9 @@ export const ticketPurchaseTemplate = (data: {
         <p><strong>Amount Paid:</strong> ${data.currency} ${data.amount.toLocaleString()}</p>
       </div>
       
-      <p>Please present this ticket number at the event entrance.</p>
+      <p>Open the attached ticket and show its QR code at the entrance. Keep your ticket number handy for manual check-in.</p>
       
-      <p>Your ticket and payment receipt are attached to this email.</p>
+      <p>${data.amount > 0 ? 'Your ticket and payment receipt are attached to this email.' : 'Your ticket is attached to this email.'}</p>
       
       <a href="${data.viewUrl || `${FRONTEND_URL}/dashboard/my-tickets`}" class="button">View My Tickets</a>
       
