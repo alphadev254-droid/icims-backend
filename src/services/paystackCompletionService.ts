@@ -327,6 +327,7 @@ async function completeEventTicket(txData: any, traceId: string, metadata: any):
       guestName: isGuest ? pendingMetadata.guestName : null,
       guestEmail: isGuest ? pendingMetadata.guestEmail : null,
       guestPhone: isGuest ? pendingMetadata.guestPhone : null,
+      ...(isGuest ? pendingMetadata.attendeeAffiliation : {}),
   }, {
       userId: effectiveUserId || null,
       churchId: pendingTx.churchId,

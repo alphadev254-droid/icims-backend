@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { ticketAffiliationSchema, snapshotTicketAffiliation } = require('../dist/lib/eventTicketAffiliation');
 const {
   checkTicketStock, hasEventEnded, resolveTicketCategory, ticketCategoriesInput, verifyPaychanguTicketAmount,
 } = require('../dist/lib/eventTicketCategories');
@@ -57,4 +58,19 @@ test('ticket reconciliation rejects provider totals or currencies that differ fr
   assert.doesNotThrow(() => verifyPaychanguTicketAmount({ amount: '1200.00', currency: 'MWK' }, pending));
   assert.throws(() => verifyPaychanguTicketAmount({ amount: 120, currency: 'MWK' }, pending), { status: 400 });
   assert.throws(() => verifyPaychanguTicketAmount({ amount: 1200, currency: 'KES' }, pending), { status: 400 });
+});
+
+test('guest affiliation records outside church text or an explicit no-church choice', async () => {
+  assert.equal(ticketAffiliationSchema.safeParse({ type: 'guest' }).success, false);
+  assert.equal(ticketAffiliationSchema.safeParse({ type: 'guest', churchName: 'Church\nName' }).success, false);
+  const input = ticketAffiliationSchema.parse({ type: 'guest', churchName: ' Hope Church ' });
+  assert.deepEqual(await snapshotTicketAffiliation(input, 'ministry-a', ['church-a']), {
+    attendeeAffiliation: 'guest', attendeeChurchId: null, attendeeChurchName: 'Hope Church',
+  });
+  assert.equal((await snapshotTicketAffiliation({ type: 'guest', churchName: null }, 'ministry-a', [])).attendeeChurchName, null);
+});
+
+test('listed and other ministry affiliations cannot be interchanged', async () => {
+  await assert.rejects(snapshotTicketAffiliation({ type: 'ministry_member', churchId: 'listed' }, 'ministry-a', ['listed']), { status: 400 });
+  await assert.rejects(snapshotTicketAffiliation({ type: 'listed_member', churchId: 'other' }, 'ministry-a', ['listed']), { status: 400 });
 });

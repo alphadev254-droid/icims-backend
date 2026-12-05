@@ -265,6 +265,7 @@ if (pendingTx.type === 'event_ticket') {
       guestName: isGuestTicket ? metadata.guestName : null,
       guestEmail: isGuestTicket ? metadata.guestEmail : null,
       guestPhone: isGuestTicket ? metadata.guestPhone : null,
+      ...(isGuestTicket ? metadata.attendeeAffiliation : {}),
   }, {
       userId: effectiveUserId,
       churchId: pendingTx.churchId,

@@ -504,6 +504,7 @@ export async function getPublicProfile(req: Request, res: Response): Promise<voi
       id: true, title: true, description: true, date: true, endDate: true,
       time: true, location: true, imageUrl: true, isFree: true,
       ticketPrice: true, currency: true, requiresTicket: true, scopeType: true,
+      allowPublicTicketing: true,
       ticketCategories: { select: { id: true, name: true, description: true, priceMinor: true, capacity: true, archivedAt: true }, orderBy: { name: 'asc' } },
       church: { select: { id: true, name: true } },
       linkedChurches: { select: { churchId: true, church: { select: { id: true, name: true } } } },

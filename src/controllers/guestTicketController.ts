@@ -9,6 +9,7 @@ import { ticketPurchaseTemplate } from '../lib/emailTemplates';
 import { generateTicketPDF } from '../lib/ticketPDF';
 import { checkTicketStock, issueTickets, reserveTicketPayment, resolveTicketCategory, TicketSaleError, withEventInventory } from '../lib/eventTicketCategories';
 import { hasFeature } from '../lib/packageChecker';
+import { listTicketAffiliations, snapshotTicketAffiliation, ticketAffiliationSchema, type TicketAffiliation } from '../lib/eventTicketAffiliation';
 
 const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY!;
 const PAYSTACK_BASE_URL = process.env.PAYSTACK_BASE_URL || 'https://api.paystack.co';
@@ -17,11 +18,11 @@ const FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:8080';
 
 const guestTicketSchema = z.object({
   eventId: z.string().min(1, 'Event ID required'),
-  churchId: z.string().optional(),
   guestName: z.string().trim().min(1, 'Full name required').max(120).regex(/^[^\x00-\x1F\x7F]*$/),
   guestEmail: z.string().trim().max(191).email('Valid email required'),
   guestPhone: z.string().trim().max(40).regex(/^[+\d ().-]*$/).optional(),
   categoryId: z.string().min(1).max(191).optional(),
+  affiliation: ticketAffiliationSchema,
   quantity: z.number().int().positive().max(50).default(1),
 });
 
@@ -41,6 +42,21 @@ function featureUnavailableMessage(featureName: string) {
 function eventChurchIds(event: { churchId: string; linkedChurches?: Array<{ churchId: string }> }): string[] {
   const ids = event.linkedChurches?.map(link => link.churchId) ?? [];
   return [...new Set(ids.length > 0 ? ids : [event.churchId])];
+}
+
+export async function getGuestTicketAffiliations(req: Request, res: Response): Promise<void> {
+  const { eventId } = z.object({ eventId: z.string().min(1).max(191) }).parse(req.params);
+  const event = await prisma.event.findUnique({
+    where: { id: eventId },
+    select: { churchId: true, requiresTicket: true, allowPublicTicketing: true, publicationStatus: true,
+      church: { select: { ministryAdminId: true } }, linkedChurches: { select: { churchId: true } } },
+  });
+  if (!event || event.publicationStatus !== 'published' || !event.requiresTicket || !event.allowPublicTicketing ||
+      !(await eventOwnerHasFeature(eventId, 'event_public_links')) || !(await eventOwnerHasFeature(eventId, 'event_guest_booking'))) {
+    throw new TicketSaleError(404, 'Public ticket booking is unavailable.');
+  }
+  const data = await listTicketAffiliations(event.church.ministryAdminId, eventChurchIds(event));
+  res.json({ success: true, data });
 }
 
 function resolveTicketChurchId(event: { churchId: string; linkedChurches?: Array<{ churchId: string }> }, requestedChurchId?: string | null) {
@@ -166,7 +182,7 @@ export async function getGuestTicketFees(req: Request, res: Response): Promise<v
   const gateway = await getPaymentGatewayByChurch(resolved.churchId);
   const currency = getCurrency(gateway);
   const gatewayCountry = getGatewayCountry(gateway);
-  if (snapshot.categoryId && currency !== snapshot.ticketCurrency) throw new TicketSaleError(400, 'The selected payment method does not support this ticket currency.');
+  if (event.currency && currency !== snapshot.ticketCurrency) throw new TicketSaleError(400, 'The selected payment method does not support this ticket currency.');
   const fees = calculatePaymentFees(snapshot.unitPriceMinor * quantity / 100, gatewayCountry);
 
   res.json({
@@ -192,7 +208,7 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
     return;
   }
 
-  const { eventId, churchId: requestedChurchId, guestName, guestEmail, guestPhone, quantity, categoryId } = parsed.data;
+  const { eventId, guestName, guestEmail, guestPhone, quantity, categoryId, affiliation } = parsed.data;
 
   const event = await prisma.event.findUnique({
     where: { id: eventId },
@@ -235,7 +251,8 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
     return;
   }
   // ── Free event: create ticket directly, no payment gateway ──────────────────
-  const resolved = resolveTicketChurchId(event, requestedChurchId);
+  const attendeeAffiliation = await snapshotTicketAffiliation(affiliation, event.church.ministryAdminId, eventChurchIds(event));
+  const resolved = resolveTicketChurchId(event);
   if (resolved.error || !resolved.churchId) {
     res.status(400).json({ success: false, message: resolved.error || 'Invalid event church' });
     return;
@@ -244,7 +261,7 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
 
   const { snapshot } = await resolveTicketCategory(prisma, eventId, categoryId);
   if (snapshot.unitPriceMinor === 0) {
-    await handleFreeGuestTicket({ event, categoryId, selectedChurch, guestName, guestEmail, guestPhone: guestPhone || null, quantity, traceId, res });
+    await handleFreeGuestTicket({ event, categoryId, selectedChurch, guestName, guestEmail, guestPhone: guestPhone || null, attendeeAffiliation, quantity, traceId, res });
     return;
   }
 
@@ -277,6 +294,7 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
         eventTitle: event.title,
         quantity,
         ticketSnapshot: choice,
+        attendeeAffiliation,
         baseAmount: fees.baseAmount,
         convenienceFee: fees.convenienceFee,
         systemFeeAmount: fees.systemFeeAmount,
@@ -303,7 +321,7 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
 }
 
 async function handleFreeGuestTicket({
-  event, categoryId, selectedChurch, guestName, guestEmail, guestPhone, quantity, traceId, res,
+  event, categoryId, selectedChurch, guestName, guestEmail, guestPhone, attendeeAffiliation, quantity, traceId, res,
 }: {
   event: any;
   categoryId?: string;
@@ -311,6 +329,7 @@ async function handleFreeGuestTicket({
   guestName: string;
   guestEmail: string;
   guestPhone: string | null;
+  attendeeAffiliation: TicketAffiliation;
   quantity: number;
   traceId: string;
   res: Response;
@@ -335,6 +354,7 @@ async function handleFreeGuestTicket({
       guestName,
       guestEmail,
       guestPhone,
+      ...attendeeAffiliation,
     });
   });
   for (const ticket of tickets) {
@@ -403,7 +423,7 @@ async function initiatePaystackGuestPayment(
   res: Response
 ): Promise<void> {
   try {
-    const metadata = JSON.parse(pendingTx.metadata);
+    const { attendeeAffiliation: _attendeeAffiliation, ...metadata } = JSON.parse(pendingTx.metadata);
     const amountInKobo = Math.round(fees.totalAmount * 100);
 
     const subaccount = await prisma.subaccount.findUnique({ where: { churchId } });

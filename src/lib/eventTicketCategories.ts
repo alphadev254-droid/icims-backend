@@ -166,10 +166,10 @@ export async function reserveTicketPayment(
       throw new TicketSaleError(403, 'Public ticket purchasing is not enabled for this event.');
     }
     const linkedChurches = await db.eventChurch.findMany({ where: { eventId }, select: { churchId: true } });
-    if (!(linkedChurches.length ? linkedChurches.some(link => link.churchId === checkout.churchId) : checkout.churchId === event.churchId)) {
+    if (!(checkout.churchId === event.churchId || linkedChurches.some(link => link.churchId === checkout.churchId))) {
       throw new TicketSaleError(403, 'This event is not available for the selected church.');
     }
-    if (snapshot.unitPriceMinor <= 0 || (snapshot.categoryId && checkout.currency !== snapshot.ticketCurrency)) {
+    if (snapshot.unitPriceMinor <= 0 || (event.currency && checkout.currency !== snapshot.ticketCurrency)) {
       throw new TicketSaleError(400, 'This ticket cannot be purchased with the selected payment method or currency.');
     }
     return db.pendingTransaction.create({

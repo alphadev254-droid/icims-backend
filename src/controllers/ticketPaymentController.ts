@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { z } from 'zod';
 import prisma from '../lib/prisma';
 import axios from 'axios';
-import { getPaymentGateway, getCurrency, getGatewayCountry } from '../utils/gatewayRouter';
+import { getPaymentGatewayByChurch, getCurrency, getGatewayCountry } from '../utils/gatewayRouter';
 import { calculatePaymentFees } from '../utils/feeCalculations';
 import { recordPaymentEvent } from '../middleware/metrics';
 import { displayName, maskEmail, maskPhone } from '../utils/logger';
@@ -90,7 +90,7 @@ export async function initiateTicketPurchase(req: Request, res: Response): Promi
   }
 
   // Determine gateway using existing function (handles member → church → ministryAdmin → country)
-  const gateway = await getPaymentGateway(userId);
+  const gateway = await getPaymentGatewayByChurch(ticketChurchId);
   const currency = getCurrency(gateway);
   const gatewayCountry = getGatewayCountry(gateway);
   

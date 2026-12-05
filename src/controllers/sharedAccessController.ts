@@ -354,6 +354,7 @@ export async function getMyLinks(req: Request, res: Response): Promise<void> {
       usageLimit: true,
       lastUsedAt: true,
       createdAt: true,
+      attendance: { select: { eventId: true } },
       church: {
         select: {
           id: true,

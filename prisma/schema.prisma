@@ -656,6 +656,9 @@ model EventTicket {
   guestName     String?
   guestEmail    String?
   guestPhone    String?
+  attendeeAffiliation String? @db.VarChar(24)
+  attendeeChurchId String?
+  attendeeChurchName String? @db.VarChar(191)
   attended      Boolean   @default(false)
   attendedAt    DateTime?
   createdAt     DateTime  @default(now())

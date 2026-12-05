@@ -27,6 +27,7 @@ import {
 } from '../controllers/attendanceController';
 import { authenticate, authenticateOptional, authorizePermission } from '../middleware/auth';
 import { requireFeature } from '../middleware/packageCheck';
+import { asyncRoute } from '../middleware/asyncRoute';
 
 const router = Router();
 
@@ -37,8 +38,8 @@ router.post('/check-in/:token/guest', checkInGuestByQr);
 router.use(authenticate);
 
 router.get('/',       authorizePermission('attendance:read'),   getAttendance);
-router.post('/',      authorizePermission('attendance:create'), createAttendance);
-router.post('/start-qr', authorizePermission('attendance:create'), startQrAttendance);
+router.post('/',      authorizePermission('attendance:create'), asyncRoute(createAttendance));
+router.post('/start-qr', authorizePermission('attendance:create'), asyncRoute(startQrAttendance));
 router.get('/visitors',                    authorizePermission('attendance:read'),   getServiceVisitorsReport);
 router.get('/:id/visitors',                authorizePermission('attendance:read'),   getAttendanceVisitors);
 router.post('/:id/visitors',               authorizePermission('attendance:update'), addAttendanceVisitor);
@@ -52,7 +53,7 @@ router.post('/:id/qr/activate',            authorizePermission('attendance:updat
 router.post('/:id/qr/close',               authorizePermission('attendance:update'), closeAttendanceQr);
 router.post('/:id/qr/regenerate',          authorizePermission('attendance:update'), regenerateAttendanceQr);
 router.post('/:id/scan-member',            authorizePermission('attendance:update'), scanMemberAttendanceQr);
-router.post('/:id/scan-ticket',            requireFeature('event_ticket_scanning'), authorizePermission('attendance:update'), scanEventTicketAttendance);
+router.post('/:id/scan-ticket',            requireFeature('event_ticket_scanning'), authorizePermission('attendance:update'), asyncRoute(scanEventTicketAttendance));
 router.post('/:id/scan-visitor',           authorizePermission('attendance:update'), scanVisitorAttendance);
 router.get('/:id',                         authorizePermission('attendance:read'),   getAttendanceById);
 router.put('/:id',                         authorizePermission('attendance:update'), updateAttendance);

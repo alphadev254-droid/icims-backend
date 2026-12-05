@@ -1,10 +1,12 @@
 import { Request, Response } from 'express';
 import crypto from 'crypto';
 import { z } from 'zod';
+import type { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { getAccessibleChurchIds } from '../lib/churchScope';
 import { searchActiveMembers } from '../lib/memberSearch';
 import { dateRangeInTimeZone, resolveTimeZone } from '../lib/timezone';
+import { withEventInventory } from '../lib/eventTicketCategories';
 
 const visitorSchema = z.object({
   name: z.string().min(1, 'Visitor name required'),
@@ -37,7 +39,10 @@ const schema = z.object({
   churchId: z.string().optional(),
   visitors: z.array(visitorSchema).optional(),
 });
-const createAttendanceSchema = schema.extend({ ticketRosterOnly: z.literal(true).optional() });
+const createAttendanceSchema = schema.extend({
+  ticketRosterOnly: z.literal(true).optional(),
+  startOnly: z.literal(true).optional(),
+});
 
 const qrSettingsSchema = z.object({
   digitalCheckInEnabled: z.boolean().optional(),
@@ -80,7 +85,7 @@ const ticketScanSchema = z.object({
   ticket: z.string().trim().min(1, 'Ticket number or QR value is required'),
 });
 
-const attendanceListSelect: any = {
+const attendanceListSelect = {
   id: true,
   churchId: true,
   date: true,
@@ -108,7 +113,7 @@ const attendanceListSelect: any = {
   qrRegeneratedAt: true,
   church: { select: { id: true, name: true, ministryAdminId: true } },
   _count: { select: { participants: true } },
-};
+} satisfies Prisma.AttendanceSelect;
 
 function generateQrToken() {
   return crypto.randomBytes(24).toString('base64url');
@@ -159,13 +164,13 @@ function ageBucketFromBracket(ageBracket?: string | null) {
   return Number.isFinite(numericAge) ? ageBucketFromAge(numericAge) : null;
 }
 
-function attendanceIncrementData(gender?: string | null, ageBucket?: string | null, isGuest = false) {
-  const data: any = { totalAttendees: { increment: 1 } };
+function attendanceIncrementData(gender?: string | null, ageBucket?: string | null, isGuest = false, countAttendee = true) {
+  const data: Prisma.AttendanceUpdateInput = countAttendee ? { totalAttendees: { increment: 1 } } : {};
   const normalizedGender = String(gender || '').toLowerCase();
   if (normalizedGender === 'male') data.maleCount = { increment: 1 };
   if (normalizedGender === 'female') data.femaleCount = { increment: 1 };
   if (ageBucket && ['children', 'youth', 'youngAdults', 'adults', 'seniors'].includes(ageBucket)) {
-    data[ageBucket] = { increment: 1 };
+    Object.assign(data, { [ageBucket]: { increment: 1 } });
   }
   if (isGuest) data.newVisitors = { increment: 1 };
   return data;
@@ -393,6 +398,7 @@ async function resolveAttendanceTargetChurch(
   const allowedEventChurchIds = eventChurchIds(event);
   const canAccessEvent = allowedEventChurchIds.some(id => accessibleChurchIds.includes(id));
   if (!canAccessEvent) return { ok: false as const, status: 403, message: 'Access denied to this event' };
+  if (event.status === 'cancelled') return { ok: false as const, status: 400, message: 'Cannot start attendance for a cancelled event' };
 
   return { ok: true as const, churchId: event.churchId, event };
 }
@@ -664,7 +670,7 @@ export async function getAttendance(req: Request, res: Response): Promise<void> 
   const userId = req.user?.userId;
   const churchId = req.user?.churchId;
   const roleName = req.user?.role ?? 'member';
-  const { churchId: filterChurchId, serviceType, startDate, endDate } = req.query;
+  const { churchId: filterChurchId, serviceType, startDate, endDate, kind, eventId } = req.query;
   
   if (!userId) {
     res.status(401).json({ success: false, message: 'Not authenticated' });
@@ -686,9 +692,13 @@ export async function getAttendance(req: Request, res: Response): Promise<void> 
     return;
   }
 
-  async function buildAttendanceScopeWhere(scopedChurchIds: string[]) {
-    const accessibleEvents = await (prisma.event as any).findMany({
+  async function buildAttendanceScopeWhere(scopedChurchIds: string[]): Promise<Prisma.AttendanceWhereInput> {
+    const serviceScope = { churchId: { in: scopedChurchIds }, eventId: null };
+    if (kind === 'service') return serviceScope;
+
+    const accessibleEvents = await prisma.event.findMany({
       where: {
+        id: typeof eventId === 'string' && eventId ? eventId : undefined,
         OR: [
           { churchId: { in: scopedChurchIds } },
           { linkedChurches: { some: { churchId: { in: scopedChurchIds } } } },
@@ -696,13 +706,8 @@ export async function getAttendance(req: Request, res: Response): Promise<void> 
       },
       select: { id: true },
     });
-    const eventIds = accessibleEvents.map((event: any) => event.id);
-    return {
-      OR: [
-        { churchId: { in: scopedChurchIds }, eventId: null },
-        ...(eventIds.length ? [{ eventId: { in: eventIds } }] : []),
-      ],
-    };
+    const eventScope = { eventId: { in: accessibleEvents.map(event => event.id) } };
+    return kind === 'event' ? eventScope : { OR: [serviceScope, eventScope] };
   }
 
   let scopedChurchIds = accessibleChurchIds;
@@ -718,7 +723,7 @@ export async function getAttendance(req: Request, res: Response): Promise<void> 
       return;
     }
   }
-  const whereClause: any = await buildAttendanceScopeWhere(scopedChurchIds);
+  const whereClause = await buildAttendanceScopeWhere(scopedChurchIds);
   if (serviceType && typeof serviceType === 'string') {
     whereClause.serviceType = serviceType;
   }
@@ -731,43 +736,30 @@ export async function getAttendance(req: Request, res: Response): Promise<void> 
     );
   }
 
-  const page  = Math.max(1, parseInt(req.query.page  as string) || 1);
-  const limit = Math.min(parseInt(req.query.limit as string) || 100, 500);
-  const skip  = (page - 1) * limit;
+  const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
   const isExport = req.query.export === 'true';
-
-  if (isExport) {
-    // Export mode: respect limit+page params (capped at 5000 per batch), return pagination wrapper
-    const exportLimit = Math.min(parseInt(req.query.limit as string) || 5000, 5000);
-    const exportSkip = (page - 1) * exportLimit;
-    const [records, total] = await Promise.all([
-      prisma.attendance.findMany({
-        where: whereClause,
-        select: attendanceListSelect,
-        orderBy: { date: 'desc' },
-        skip: exportSkip,
-        take: exportLimit,
-      }),
-      prisma.attendance.count({ where: whereClause }),
-    ]);
-    const enrichedRecords = await enrichAttendanceRecordsWithParticipantCounts(records);
-    res.json({ success: true, data: enrichedRecords, pagination: { page, limit: exportLimit, total, totalPages: Math.ceil(total / exportLimit) } });
-    return;
-  }
+  const maxLimit = isExport ? 5000 : 500;
+  const limit = Math.max(1, Math.min(parseInt(req.query.limit as string, 10) || (isExport ? maxLimit : 100), maxLimit));
 
   const [records, total] = await Promise.all([
     prisma.attendance.findMany({
       where: whereClause,
       select: attendanceListSelect,
-      orderBy: { date: 'desc' },
-      skip,
+      orderBy: [{ date: 'desc' }, { id: 'desc' }],
+      skip: (page - 1) * limit,
       take: limit,
     }),
     prisma.attendance.count({ where: whereClause }),
   ]);
   
   const enrichedRecords = await enrichAttendanceRecordsWithParticipantCounts(records);
-  res.json({ success: true, data: enrichedRecords, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } });
+  const ids = kind === 'event' ? [...new Set(records.flatMap(record => record.eventId ? [record.eventId] : []))] : [];
+  const events = ids.length ? await prisma.event.findMany({
+    where: { id: { in: ids } }, select: { id: true, title: true, requiresTicket: true },
+  }) : [];
+  const eventsById = new Map(events.map(event => [event.id, event]));
+  const data = kind === 'event' ? enrichedRecords.map(record => ({ ...record, event: eventsById.get(record.eventId) ?? null })) : enrichedRecords;
+  res.json({ success: true, data, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } });
 }
 
 export async function createAttendance(req: Request, res: Response): Promise<void> {
@@ -788,9 +780,13 @@ export async function createAttendance(req: Request, res: Response): Promise<voi
     return;
   }
 
-  const { churchId: requestedChurchId, eventId, serviceId, visitors, ticketRosterOnly, ...data } = parsed.data;
+  const { churchId: requestedChurchId, eventId, serviceId, visitors, ticketRosterOnly, startOnly, ...data } = parsed.data;
   if (ticketRosterOnly && (!eventId || serviceId)) {
     res.status(400).json({ success: false, message: 'Select an event to save ticket attendance.' });
+    return;
+  }
+  if (startOnly && (!eventId || ticketRosterOnly || visitors?.length)) {
+    res.status(400).json({ success: false, message: 'Choose an event to start an attendance record.' });
     return;
   }
   if (serviceId && eventId) {
@@ -859,26 +855,31 @@ export async function createAttendance(req: Request, res: Response): Promise<voi
   const newVisitorsCount = visitors && visitors.length > 0 ? visitors.length : data.newVisitors;
   const newConvertsCount = visitors?.filter(v => v.isNewConvert).length ?? 0;
 
-  // For event attendance, check if record exists for same event and date
+  if (eventId && (startOnly || ticketRosterOnly)) {
+    const outcome = await withEventInventory(eventId, async db => {
+      const existing = await db.attendance.findFirst({ where: { eventId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
+      if (startOnly && existing) return { record: existing, created: false };
+
+      const ticketCount = await db.eventTicket.count({ where: { eventId, attended: true, status: { not: 'cancelled' } } });
+      if (existing) {
+        const otherAttendees = await db.attendanceParticipant.count({ where: { attendanceId: existing.id, eventTicketId: null } });
+        const record = await db.attendance.update({ where: { id: existing.id }, data: { totalAttendees: ticketCount + otherAttendees } });
+        return { record, created: false };
+      }
+
+      const record = await db.attendance.create({
+        data: { ...data, churchId: targetChurchId, eventId, date: attendanceDate, totalAttendees: ticketCount, serviceType: data.serviceType || 'Event' },
+      });
+      return { record, created: true };
+    });
+    res.status(outcome.created ? 201 : 200).json({ success: true, data: outcome.record, updated: !outcome.created });
+    return;
+  }
+
   if (eventId) {
     const existing = await prisma.attendance.findFirst({
       where: { eventId },
     });
-
-    if (ticketRosterOnly) {
-      data.totalAttendees = await prisma.eventTicket.count({ where: { eventId, attended: true, status: { not: 'cancelled' } } });
-      if (existing) {
-        data.totalAttendees += await prisma.attendanceParticipant.count({
-          where: { attendanceId: existing.id, eventTicketId: null },
-        });
-        const updated = await prisma.attendance.update({
-          where: { id: existing.id },
-          data: { totalAttendees: data.totalAttendees },
-        });
-        res.json({ success: true, data: updated, updated: true });
-        return;
-      }
-    }
 
     if (existing) {
       const updated = await prisma.attendance.update({
@@ -1009,64 +1010,50 @@ export async function startQrAttendance(req: Request, res: Response): Promise<vo
     res.status(400).json({ success: false, message: 'QR active until must be after QR active from' });
     return;
   }
-  const dateOnly = new Date(attendanceDate.getFullYear(), attendanceDate.getMonth(), attendanceDate.getDate());
-  const existingWhere: any = service
-    ? { serviceId: service.id }
-    : parsed.data.eventId
-    ? { eventId: parsed.data.eventId }
-    : {
-        churchId: targetChurchId,
-        serviceType: parsed.data.serviceType,
-        date: {
-          gte: dateOnly,
-          lt: new Date(dateOnly.getTime() + 24 * 60 * 60 * 1000),
+  const eventId = parsed.data.eventId;
+  const targetWhere = service ? { serviceId: service.id } : { eventId };
+  const include = { church: { select: { id: true, name: true } }, _count: { select: { participants: true } } } satisfies Prisma.AttendanceInclude;
+  const startQr = async (db: Prisma.TransactionClient) => {
+    const existing = await db.attendance.findFirst({ where: targetWhere, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
+    if (existing) {
+      const record = await db.attendance.update({
+        where: { id: existing.id },
+        data: {
+          digitalCheckInEnabled: true,
+          qrStatus: 'active',
+          qrToken: existing.qrToken || generateQrToken(),
+          qrActiveFrom: qrActiveFrom.date || existing.qrActiveFrom || attendanceDate,
+          qrActiveUntil: qrActiveUntil.date,
         },
-      };
+        include,
+      });
+      return { record, created: false };
+    }
 
-  const existing = await (prisma.attendance as any).findFirst({ where: existingWhere });
-  if (existing) {
-    const updated = await (prisma.attendance as any).update({
-      where: { id: existing.id },
+    const record = await db.attendance.create({
       data: {
+        churchId: targetChurchId,
+        eventId,
+        serviceId: service?.id,
+        date: attendanceDate,
+        totalAttendees: eventId ? await db.eventTicket.count({
+          where: { eventId, attended: true, status: { not: 'cancelled' } },
+        }) : 0,
+        serviceType: service?.type || service?.title || parsed.data.serviceType,
+        notes: parsed.data.notes,
         digitalCheckInEnabled: true,
         qrStatus: 'active',
-        qrToken: existing.qrToken || generateQrToken(),
-        qrActiveFrom: qrActiveFrom.date || existing.qrActiveFrom || attendanceDate,
+        qrToken: generateQrToken(),
+        qrActiveFrom: effectiveQrActiveFrom,
         qrActiveUntil: qrActiveUntil.date,
       },
-      include: { church: { select: { id: true, name: true } }, _count: { select: { participants: true } } },
+      include,
     });
-    res.json({ success: true, data: updated, updated: true });
-    return;
-  }
+    return { record, created: true };
+  };
 
-  const record = await (prisma.attendance as any).create({
-    data: {
-      churchId: targetChurchId,
-      eventId: parsed.data.eventId,
-      serviceId: service?.id,
-      date: attendanceDate,
-      totalAttendees: 0,
-      maleCount: 0,
-      femaleCount: 0,
-      children: 0,
-      youth: 0,
-      youngAdults: 0,
-      adults: 0,
-      seniors: 0,
-      newVisitors: 0,
-      serviceType: service?.type || service?.title || parsed.data.serviceType,
-      notes: parsed.data.notes,
-      digitalCheckInEnabled: true,
-      qrStatus: 'active',
-      qrToken: generateQrToken(),
-      qrActiveFrom: effectiveQrActiveFrom,
-      qrActiveUntil: qrActiveUntil.date,
-    },
-    include: { church: { select: { id: true, name: true } }, _count: { select: { participants: true } } },
-  });
-
-  res.status(201).json({ success: true, data: record });
+  const outcome = eventId ? await withEventInventory(eventId, startQr) : await startQr(prisma);
+  res.status(outcome.created ? 201 : 200).json({ success: true, data: outcome.record, updated: !outcome.created });
 }
 
 export async function getAttendanceById(req: Request, res: Response): Promise<void> {
@@ -1081,8 +1068,10 @@ export async function getAttendanceById(req: Request, res: Response): Promise<vo
     where: { id },
     select: attendanceListSelect,
   });
-
-  res.json({ success: true, data: record });
+  const event = record?.eventId ? await prisma.event.findUnique({
+    where: { id: record.eventId }, select: { id: true, title: true, requiresTicket: true },
+  }) : null;
+  res.json({ success: true, data: record ? { ...record, event } : record });
 }
 
 export async function updateAttendance(req: Request, res: Response): Promise<void> {
@@ -2031,7 +2020,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
     include: {
       user: { select: { firstName: true, lastName: true, email: true, phone: true, memberType: true, gender: true, dateOfBirth: true } },
       sourceChurch: { select: { id: true, name: true } },
-      eventTicket: { select: { id: true, ticketNumber: true, categoryName: true, church: { select: { id: true, name: true } } } },
+      eventTicket: { select: { id: true, ticketNumber: true, categoryName: true, attendeeAffiliation: true, attendeeChurchName: true, church: { select: { id: true, name: true } } } },
     },
   });
   if (existingByTicket) {
@@ -2061,7 +2050,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
       include: {
         user: { select: { firstName: true, lastName: true, email: true, phone: true, memberType: true, gender: true, dateOfBirth: true } },
         sourceChurch: { select: { id: true, name: true } },
-        eventTicket: { select: { id: true, ticketNumber: true, categoryName: true, church: { select: { id: true, name: true } } } },
+        eventTicket: { select: { id: true, ticketNumber: true, categoryName: true, attendeeAffiliation: true, attendeeChurchName: true, church: { select: { id: true, name: true } } } },
       },
     });
     if (existingMember) {
@@ -2071,13 +2060,13 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
       }).catch(() => {});
       res.json({
         success: true,
-        data: { ...existingMember, eventTicket: { id: ticket.id, ticketNumber: ticket.ticketNumber, categoryName: ticket.categoryName, church: ticket.church } },
+        data: { ...existingMember, eventTicket: { id: ticket.id, ticketNumber: ticket.ticketNumber, categoryName: ticket.categoryName, attendeeAffiliation: ticket.attendeeAffiliation, attendeeChurchName: ticket.attendeeChurchName, church: ticket.church } },
         alreadyCheckedIn: true,
       });
       return;
     }
 
-    const participant = await prisma.$transaction(async (tx) => {
+    const participant = await withEventInventory(ticket.eventId, async tx => {
       const created = await (tx as any).attendanceParticipant.create({
         data: {
           attendanceId,
@@ -2089,16 +2078,16 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
         include: {
           user: { select: { firstName: true, lastName: true, email: true, phone: true, memberType: true, gender: true, dateOfBirth: true } },
           sourceChurch: { select: { id: true, name: true } },
-          eventTicket: { select: { id: true, ticketNumber: true, categoryName: true, church: { select: { id: true, name: true } } } },
+          eventTicket: { select: { id: true, ticketNumber: true, categoryName: true, attendeeAffiliation: true, attendeeChurchName: true, church: { select: { id: true, name: true } } } },
         },
       });
-      await (tx as any).eventTicket.update({
-        where: { id: ticket.id },
+      const checkIn = await tx.eventTicket.updateMany({
+        where: { id: ticket.id, attended: false },
         data: { attended: true, attendedAt: new Date() },
       });
       await (tx.attendance as any).update({
         where: { id: attendanceId },
-        data: attendanceIncrementData(matchedMember.gender, ageBucketForMember(matchedMember)),
+        data: attendanceIncrementData(matchedMember.gender, ageBucketForMember(matchedMember), false, checkIn.count > 0),
       });
       return created;
     });
@@ -2107,7 +2096,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
     return;
   }
 
-  const participant = await prisma.$transaction(async (tx) => {
+  const participant = await withEventInventory(ticket.eventId, async tx => {
     const created = await (tx as any).attendanceParticipant.create({
       data: {
         attendanceId,
@@ -2120,16 +2109,16 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
       },
       include: {
         sourceChurch: { select: { id: true, name: true } },
-        eventTicket: { select: { id: true, ticketNumber: true, categoryName: true, church: { select: { id: true, name: true } } } },
+        eventTicket: { select: { id: true, ticketNumber: true, categoryName: true, attendeeAffiliation: true, attendeeChurchName: true, church: { select: { id: true, name: true } } } },
       },
     });
-    await (tx as any).eventTicket.update({
-      where: { id: ticket.id },
+    const checkIn = await tx.eventTicket.updateMany({
+      where: { id: ticket.id, attended: false },
       data: { attended: true, attendedAt: new Date() },
     });
     await (tx.attendance as any).update({
       where: { id: attendanceId },
-      data: attendanceIncrementData(null, null, true),
+      data: attendanceIncrementData(null, null, true, checkIn.count > 0),
     });
     return created;
   });

@@ -419,6 +419,7 @@ async function processPaychanguTicket(pendingTx: any, metadata: any, payload: an
       guestName: isGuest ? metadata.guestName : null,
       guestEmail: isGuest ? metadata.guestEmail : null,
       guestPhone: isGuest ? metadata.guestPhone : null,
+      ...(isGuest ? metadata.attendeeAffiliation : {}),
   }, {
       userId: effectiveUserId,
       churchId: pendingTx.churchId,

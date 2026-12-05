@@ -1,8 +1,9 @@
 import { Router } from 'express';
-import { getEvents, getEvent, getEventSelect, createEvent, updateEvent, deleteEvent, bookTicket, getMyTickets, getEventTickets, createManualTicket, getUnallocatedTransactions, getTicketTransaction, markAttendance, downloadTicket, cancelTicket, getPublicEvent } from '../controllers/eventController';
+import { getEvents, getEvent, getEventSelect, createEvent, updateEvent, deleteEvent, bookTicket, getMyTickets, getEventTickets, createManualTicket, getManualTicketAffiliations, getUnallocatedTransactions, getTicketTransaction, markAttendance, downloadTicket, cancelTicket, getPublicEvent } from '../controllers/eventController';
 import { authenticate, authorizeAnyPermission, authorizePermission } from '../middleware/auth';
 import { requireFeature } from '../middleware/packageCheck';
 import { asyncRoute } from '../middleware/asyncRoute';
+import { getEventTicketCurrency } from '../controllers/eventController';
 import { getProgram, saveProgram, deleteProgram, downloadProgram, searchProgramPeople, sendProgramAssignment } from '../controllers/programController';
 
 const router = Router();
@@ -11,6 +12,7 @@ const router = Router();
 router.get('/:id/public', getPublicEvent);
 
 router.use(authenticate);
+router.get('/ticket-currency', authorizeAnyPermission(['events:create', 'events:update']), asyncRoute(getEventTicketCurrency));
 
 // Specific routes first (before /:id)
 router.get('/my-tickets', requireFeature('event_member_booking'), authorizePermission('tickets:read'), getMyTickets);
@@ -47,8 +49,9 @@ router.delete('/:id', requireFeature('events_management'), authorizePermission('
 
 // Event-specific ticket routes
 router.post('/:id/manual-ticket', requireFeature('event_manual_payments'), authorizePermission('tickets:create'), asyncRoute(createManualTicket));
+router.get('/:id/manual-ticket/affiliations', requireFeature('event_manual_payments'), authorizePermission('tickets:create'), asyncRoute(getManualTicketAffiliations));
 router.get('/:id/unallocated-transactions', requireFeature('event_manual_payments'), authorizePermission('tickets:read'), asyncRoute(getUnallocatedTransactions));
 router.get('/:id/tickets', requireFeature('event_reports'), authorizePermission('tickets:read'), asyncRoute(getEventTickets));
-router.patch('/tickets/:ticketId/attendance', requireFeature('event_attendance'), authorizePermission('attendance:create'), markAttendance);
+router.patch('/tickets/:ticketId/attendance', requireFeature('event_attendance'), authorizePermission('attendance:create'), asyncRoute(markAttendance));
 
 export default router;

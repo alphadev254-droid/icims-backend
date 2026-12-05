@@ -6,8 +6,10 @@ import fs from 'fs';
 import prisma from '../lib/prisma';
 import { getAccessibleChurchIds } from '../lib/churchScope';
 import { generateTicketPDF } from '../lib/ticketPDF';
+import { getCurrency, getPaymentGatewayByChurch } from '../utils/gatewayRouter';
 import { createEventTicketWithUniqueNumber } from '../lib/eventTickets';
 import { categoryWrite, checkTicketStock, issueTickets, publicCategorySelection, resolveTicketCategory, TicketSaleError, ticketCategoriesInput, withCategoryAvailability, withEventInventory } from '../lib/eventTicketCategories';
+import { listTicketAffiliations, snapshotTicketAffiliation, ticketAffiliationSchema } from '../lib/eventTicketAffiliation';
 import { groupByDateRanges } from '../lib/dateGrouping';
 import { queueChurchPush } from '../lib/notificationQueue';
 import { queueChurchMemberEmails } from '../lib/churchMemberEmail';
@@ -68,6 +70,7 @@ const baseEventSchema = z.object({
   isFree: z.boolean().optional().default(true),
   ticketPrice: z.number().finite().min(0).max(20_000_000).nullable().optional(),
   ticketCategories: ticketCategoriesInput.optional(),
+  replaceOverallTicketCap: z.literal(true).optional(),
   currency: z.enum(['MWK', 'KES']).optional(),
   totalTickets: z.number().int().min(0).max(1_000_000).optional(),
   ticketSalesCutoff: z.string().optional(),
@@ -109,6 +112,23 @@ function actorChurchIds(req: Request) {
   return getAccessibleChurchIds(actor.role ?? 'member', actor.churchId, actor.districts, actor.traditionalAuthorities, actor.regions, actor.userId);
 }
 
+async function eventMarket(churchIds: string[]) {
+  const gateways = await Promise.all(churchIds.map(getPaymentGatewayByChurch));
+  if (!gateways.length) throw new TicketSaleError(400, 'Select a church to determine the ticket currency.');
+  if (gateways.some(gateway => gateway !== gateways[0])) {
+    throw new TicketSaleError(400, 'Paid tickets must use churches in the same payment market.');
+  }
+  return gateways[0];
+}
+
+export async function getEventTicketCurrency(req: Request, res: Response): Promise<void> {
+  const { churchId } = req.query;
+  const accessible = await actorChurchIds(req);
+  const selected = typeof churchId === 'string' ? churchId : accessible[0];
+  if (!selected || !accessible.includes(selected)) throw new TicketSaleError(403, 'Select a church you can manage.');
+  res.json({ success: true, data: { currency: getCurrency(await getPaymentGatewayByChurch(selected)) } });
+}
+
 function recurrenceOverlapMessage(
   startDate: string,
   endDate: string,
@@ -144,6 +164,7 @@ function validateOccurrenceRanges(ranges: ExactScheduleOccurrenceRangeInput[], n
 
 const manualTicketSchema = bookTicketSchema.extend({
   attendeeType: z.enum(['member', 'guest']).optional().default('member'),
+  affiliation: ticketAffiliationSchema.optional(),
   churchId: z.string().optional(),
   guestName: z.string().trim().max(120).regex(/^[^\x00-\x1F\x7F]*$/).optional(),
   guestEmail: z.string().trim().max(191).email('Valid guest email required').optional(),
@@ -167,7 +188,7 @@ function intersection(left: string[], right: string[]): string[] {
   return left.filter(value => rightSet.has(value));
 }
 
-function getEventChurchIds(event: EventWithChurchLinks): string[] {
+function getEventChurchIds(event: Pick<EventWithChurchLinks, 'churchId' | 'linkedChurches'>): string[] {
   const linkedIds = event.linkedChurches?.map(link => link.churchId) ?? [];
   return uniqueStrings(linkedIds.length > 0 ? linkedIds : [event.churchId]);
 }
@@ -279,6 +300,7 @@ export async function getEventSelect(req: Request, res: Response): Promise<void>
   const churchId = req.user?.churchId;
   const roleName = req.user?.role ?? 'member';
   const filterChurchId = req.query.churchId as string | undefined;
+  const eventId = typeof req.query.eventId === 'string' ? req.query.eventId : undefined;
   const requestedStatus = (req.query.status as string | undefined)?.trim();
   const filterStatus = requestedStatus && ['upcoming', 'ongoing', 'completed', 'cancelled', 'draft', 'schedule', 'all'].includes(requestedStatus)
     ? requestedStatus
@@ -313,6 +335,7 @@ export async function getEventSelect(req: Request, res: Response): Promise<void>
   }
 
   const where: Prisma.EventWhereInput = { AND: [eventAccessWhere(scopedChurchIds)] };
+  if (eventId) where.id = eventId;
   (where.AND as Prisma.EventWhereInput[]).push(filterStatus === 'schedule' && roleName !== 'member'
     ? { recordType: 'scheduled_source' }
     : {
@@ -338,6 +361,7 @@ export async function getEventSelect(req: Request, res: Response): Promise<void>
       scopeType: true,
       recurrenceRuleId: true,
       requiresTicket: true,
+      status: true,
       linkedChurches: { select: { churchId: true, church: { select: { id: true, name: true } } } },
       church: { select: { id: true, name: true } },
     },
@@ -610,6 +634,7 @@ export async function createEvent(req: Request, res: Response): Promise<void> {
     recurrenceRule,
     timezone: requestedTimezone,
     ticketCategories,
+    replaceOverallTicketCap: _replaceOverallTicketCap,
     ...eventData
   } = parsed.data;
   if (ticketCategories?.length) {
@@ -618,11 +643,9 @@ export async function createEvent(req: Request, res: Response): Promise<void> {
     }
     const active = ticketCategories.filter(category => !category.archived);
     if (!active.length) throw new TicketSaleError(400, 'Add at least one active ticket category.');
-    if (active.some(category => category.priceMinor > 0) && !eventData.currency) {
-      throw new TicketSaleError(400, 'Choose an event currency for paid ticket categories.');
-    }
     eventData.isFree = active.every(category => category.priceMinor === 0);
     eventData.ticketPrice = Math.min(...active.map(category => category.priceMinor)) / 100;
+    delete eventData.totalTickets;
   }
   const mode = deliveryMode ?? 'now';
   const usesExactDates = mode === 'scheduled' && schedulePattern === 'custom_dates';
@@ -711,12 +734,14 @@ export async function createEvent(req: Request, res: Response): Promise<void> {
     return;
   }
 
+  if (eventData.requiresTicket) {
+    eventData.currency = getCurrency(eventData.isFree
+      ? await getPaymentGatewayByChurch(primaryChurchId)
+      : await eventMarket(eventChurchIds)) as 'MWK' | 'KES';
+  }
   // Check if event requires payment and if Kenya account has subaccount
   if (!eventData.isFree && eventData.requiresTicket) {
-    const { getPaymentGateway } = await import('../utils/gatewayRouter');
-    const gateway = await getPaymentGateway(userId);
-    
-    if (gateway === 'paystack') {
+    if (eventData.currency === 'KES') {
       const subaccountCount = await prisma.subaccount.count({
         where: { churchId: { in: eventChurchIds } }
       });
@@ -833,13 +858,11 @@ export async function updateEvent(req: Request, res: Response): Promise<void> {
     recurrenceRule,
     timezone: requestedTimezone,
     ticketCategories,
+    replaceOverallTicketCap,
     ...eventData
   } = parsed.data;
   if (ticketCategories?.length) {
     const active = ticketCategories.filter(category => !category.archived);
-    if (active.some(category => category.priceMinor > 0) && !(eventData.currency ?? oldEvent.currency)) {
-      throw new TicketSaleError(400, 'Choose an event currency for paid ticket categories.');
-    }
     if (active.length) {
       eventData.isFree = active.every(category => category.priceMinor === 0);
       eventData.ticketPrice = Math.min(...active.map(category => category.priceMinor)) / 100;
@@ -1014,11 +1037,29 @@ export async function updateEvent(req: Request, res: Response): Promise<void> {
       : { publicationStatus: 'published' as const, publishAt: new Date(), publishedAt: new Date() }
     : {};
 
+  delete eventData.currency;
+  if (nextRequiresTicket) {
+    const marketChurches = nextEventChurchIds ?? getEventChurchIds({
+      churchId: oldEvent.churchId,
+      linkedChurches: await prisma.eventChurch.findMany({ where: { eventId }, select: { churchId: true } }),
+    });
+    eventData.currency = getCurrency(nextIsFree
+      ? await getPaymentGatewayByChurch(nextPrimaryChurchId ?? oldEvent.churchId)
+      : await eventMarket(marketChurches)) as 'MWK' | 'KES';
+  }
   const event = await withEventInventory(eventId, async db => {
-    const current = await db.event.findUniqueOrThrow({ where: { id: eventId }, select: { currency: true } });
+    const current = await db.event.findUniqueOrThrow({ where: { id: eventId }, select: { currency: true, totalTickets: true } });
     const stored = await db.eventTicketCategory.findMany({ where: { eventId }, select: { id: true } });
+    const usesCategories = stored.length > 0 || Boolean(ticketCategories?.length);
+    if (usesCategories && ticketCategories?.length && current.totalTickets && !replaceOverallTicketCap) {
+      throw new TicketSaleError(409, 'Confirm that ticket categories should replace the existing overall ticket limit.');
+    }
+    const clearOverallCap = usesCategories && Boolean(ticketCategories?.length);
+    if (usesCategories) delete eventData.totalTickets;
     const currentCurrency = current.currency === 'KSH' ? 'KES' : current.currency;
-    if (stored.length && eventData.currency && currentCurrency && eventData.currency !== currentCurrency) {
+    if (eventData.currency && currentCurrency && eventData.currency !== currentCurrency &&
+      (stored.length || await db.eventTicket.count({ where: { eventId } }) ||
+        await db.pendingTransaction.count({ where: { eventId, type: 'event_ticket', status: 'pending', expiresAt: { gt: new Date() } } }))) {
       throw new TicketSaleError(409, 'Currency cannot be changed after ticket categories are configured.');
     }
     if (eventData.requiresTicket === false) await checkTicketStock(db, eventId, 0, null, null, 0);
@@ -1056,7 +1097,7 @@ export async function updateEvent(req: Request, res: Response): Promise<void> {
       ticketSalesCutoff: eventData.ticketSalesCutoff !== undefined
         ? (eventData.ticketSalesCutoff === '' ? null : new Date(eventData.ticketSalesCutoff))
         : undefined,
-      totalTickets: eventData.totalTickets !== undefined
+      totalTickets: clearOverallCap ? null : eventData.totalTickets !== undefined
         ? (eventData.totalTickets === 0 ? null : eventData.totalTickets)
         : undefined,
       ticketPrice: eventData.ticketPrice !== undefined
@@ -1326,6 +1367,9 @@ export async function getEventTickets(req: Request, res: Response): Promise<void
       guestName: true,
       guestEmail: true,
       guestPhone: true,
+      attendeeAffiliation: true,
+      attendeeChurchId: true,
+      attendeeChurchName: true,
       _count: { select: { attendanceParticipants: true } },
       church: { select: { id: true, name: true } },
       user: { select: { id: true, firstName: true, lastName: true, email: true } },
@@ -1345,29 +1389,44 @@ export async function markAttendance(req: Request, res: Response): Promise<void>
     return;
   }
 
-  const updated = await prisma.eventTicket.updateMany({
-    where: {
-      id: ticketId,
-      status: { in: ['confirmed', 'used'] },
-      attendanceParticipants: { none: {} },
-    },
-    data: {
-      attended,
-      attendedAt: attended ? new Date() : null,
-    },
+  const churchIds = await actorChurchIds(req);
+  const scope: Prisma.EventTicketWhereInput = { id: ticketId, churchId: { in: churchIds }, event: eventAccessWhere(churchIds) };
+  const ticket = await prisma.eventTicket.findFirst({
+    where: scope,
+    select: { id: true, eventId: true, status: true, _count: { select: { attendanceParticipants: true } } },
   });
-
-  if (!updated.count) {
-    const exists = await prisma.eventTicket.findUnique({ where: { id: ticketId }, select: { id: true } });
-    res.status(exists ? 409 : 404).json({
+  if (!ticket) {
+    res.status(404).json({ success: false, message: 'Ticket not found' });
+    return;
+  }
+  if (!['confirmed', 'used'].includes(ticket.status) || ticket._count.attendanceParticipants) {
+    res.status(409).json({
       success: false,
-      message: exists ? 'Cancelled or scanned tickets cannot be changed using manual attendance.' : 'Ticket not found',
+      message: 'Only confirmed tickets that have not been scanned can be updated manually.',
     });
     return;
   }
-
-  const ticket = await prisma.eventTicket.findUnique({ where: { id: ticketId } });
-  res.json({ success: true, data: ticket });
+  const updated = await withEventInventory(ticket.eventId, async tx => {
+    const change = await tx.eventTicket.updateMany({
+      where: { ...scope, status: { in: ['confirmed', 'used'] }, attendanceParticipants: { none: {} }, attended: !attended },
+      data: { attended, attendedAt: attended ? new Date() : null },
+    });
+    if (change.count) {
+      const record = await tx.attendance.findFirst({ where: { eventId: ticket.eventId }, orderBy: { createdAt: 'asc' }, select: { id: true } });
+      if (record) {
+        await tx.attendance.updateMany({
+          where: { id: record.id, ...(attended ? {} : { totalAttendees: { gt: 0 } }) },
+          data: { totalAttendees: { increment: attended ? 1 : -1 } },
+        });
+      }
+    }
+    return tx.eventTicket.findUnique({ where: { id: ticketId } });
+  });
+  if (!updated || updated.attended !== attended) {
+    res.status(409).json({ success: false, message: 'The ticket changed during check-in. Reload the roster and try again.' });
+    return;
+  }
+  res.json({ success: true, data: updated });
 }
 
 export async function cancelTicket(req: Request, res: Response): Promise<void> {
@@ -1453,12 +1512,28 @@ export async function cancelTicket(req: Request, res: Response): Promise<void> {
   res.json({ success: true, message: 'Ticket cancelled', data: updatedTicket });
 }
 
+export async function getManualTicketAffiliations(req: Request, res: Response): Promise<void> {
+  const event = await prisma.event.findUnique({
+    where: { id: String(req.params.id) },
+    select: { id: true, churchId: true, requiresTicket: true, church: { select: { ministryAdminId: true } }, linkedChurches: { select: { churchId: true } } },
+  });
+  if (!event?.requiresTicket) throw new TicketSaleError(404, 'Ticketed event not found.');
+  const listedIds = getEventChurchIds(event);
+  const accessible = await actorChurchIds(req);
+  if (!listedIds.some(id => accessible.includes(id))) throw new TicketSaleError(403, 'Access denied to this event.');
+  if (!(await eventOwnerHasFeature(event.id, 'event_manual_payments'))) {
+    throw new TicketSaleError(403, featureUnavailableMessage('event_manual_payments'));
+  }
+  const data = await listTicketAffiliations(event.church.ministryAdminId, listedIds);
+  res.json({ success: true, data });
+}
+
 export async function createManualTicket(req: Request, res: Response): Promise<void> {
   const eventId = String(req.params.id);
   const parsed = manualTicketSchema.safeParse({ ...req.body, eventId });
   if (!parsed.success) { res.status(400).json({ success: false, message: parsed.error.errors[0].message }); return; }
 
-  const { attendeeType, memberId, categoryId, churchId, guestName, guestEmail, guestPhone, paymentMethod, reference, amount, currency, transactionStatus, ticketStatus, notes, useExistingTransaction, existingTransactionId } = parsed.data;
+  const { attendeeType, affiliation, memberId, categoryId, churchId, guestName, guestEmail, guestPhone, paymentMethod, reference, amount, transactionStatus, ticketStatus, notes, useExistingTransaction, existingTransactionId } = parsed.data;
   
   if (attendeeType === 'member' && !memberId) {
     res.status(400).json({ success: false, message: 'memberId is required for manual ticket creation' });
@@ -1468,10 +1543,13 @@ export async function createManualTicket(req: Request, res: Response): Promise<v
     res.status(400).json({ success: false, message: 'Guest name and email are required for manual guest tickets' });
     return;
   }
+  if (attendeeType === 'guest' && !affiliation) {
+    throw new TicketSaleError(400, 'Choose the attendee’s church affiliation.');
+  }
 
-  const event = await (prisma.event as any).findUnique({
+  const event = await prisma.event.findUnique({
     where: { id: eventId },
-    include: { linkedChurches: { select: { churchId: true } } },
+    include: { linkedChurches: { select: { churchId: true } }, church: { select: { ministryAdminId: true } } },
   });
   if (!event) { res.status(404).json({ success: false, message: 'Event not found' }); return; }
   if (!(await eventOwnerHasFeature(event.id, 'event_ticketing'))) {
@@ -1489,7 +1567,7 @@ export async function createManualTicket(req: Request, res: Response): Promise<v
     res.status(400).json({ success: false, message: 'Event is sold out' }); return;
   }
 
-  const allowedChurchIds = event.linkedChurches?.length ? event.linkedChurches.map((link: any) => link.churchId) : [event.churchId];
+  const allowedChurchIds = getEventChurchIds(event);
   let resolvedChurchId: string | null = null;
   let member: Awaited<ReturnType<typeof prisma.user.findUnique>> & { role?: { name: string } | null } | null = null;
 
@@ -1522,11 +1600,15 @@ export async function createManualTicket(req: Request, res: Response): Promise<v
   if (!(await eventOwnerHasFeature(event.id, 'event_manual_payments'))) {
     throw new TicketSaleError(403, featureUnavailableMessage('event_manual_payments'));
   }
+  const attendeeAffiliation = attendeeType === 'guest' && affiliation
+    ? await snapshotTicketAffiliation(affiliation, event.church.ministryAdminId, allowedChurchIds)
+    : undefined;
+  const marketCurrency = getCurrency(await getPaymentGatewayByChurch(resolvedChurchId));
   const ticket = await withEventInventory(eventId, async db => {
   const { event: current, snapshot, capacity } = await resolveTicketCategory(db, eventId, categoryId, { staff: true });
   await checkTicketStock(db, eventId, current.totalTickets, snapshot.categoryId, capacity, 1);
   const ticketAmount = snapshot.categoryId ? snapshot.unitPriceMinor / 100 : (amount ?? snapshot.unitPriceMinor / 100);
-  const ticketCurrency = snapshot.categoryId ? snapshot.ticketCurrency : (currency || snapshot.ticketCurrency);
+  const ticketCurrency = current.currency ? snapshot.ticketCurrency : marketCurrency;
   let transactionId = null;
 
   if (useExistingTransaction && existingTransactionId) {
@@ -1567,6 +1649,7 @@ export async function createManualTicket(req: Request, res: Response): Promise<v
 
   const issued = await createEventTicketWithUniqueNumber(current, {
       ...snapshot,
+      ...attendeeAffiliation,
       ticketCurrency,
       unitPriceMinor: Math.round(ticketAmount * 100),
       churchId: resolvedChurchId,
