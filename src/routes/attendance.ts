@@ -37,7 +37,7 @@ router.post('/check-in/:token/guest', checkInGuestByQr);
 
 router.use(authenticate);
 
-router.get('/',       authorizePermission('attendance:read'),   getAttendance);
+router.get('/',       authorizePermission('attendance:read'),   asyncRoute(getAttendance));
 router.post('/',      authorizePermission('attendance:create'), asyncRoute(createAttendance));
 router.post('/start-qr', authorizePermission('attendance:create'), asyncRoute(startQrAttendance));
 router.get('/visitors',                    authorizePermission('attendance:read'),   getServiceVisitorsReport);

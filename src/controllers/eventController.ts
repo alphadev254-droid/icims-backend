@@ -1372,7 +1372,7 @@ export async function getEventTickets(req: Request, res: Response): Promise<void
       attendeeChurchName: true,
       _count: { select: { attendanceParticipants: true } },
       church: { select: { id: true, name: true } },
-      user: { select: { id: true, firstName: true, lastName: true, email: true } },
+      user: { select: { id: true, firstName: true, lastName: true, email: true, phone: true } },
       transaction: { select: { amount: true, baseAmount: true, currency: true, paymentMethod: true, status: true } },
     },
     orderBy: { createdAt: 'desc' },
