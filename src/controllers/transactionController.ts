@@ -280,6 +280,13 @@ export async function updateTransactionStatus(req: Request, res: Response): Prom
     return;
   }
 
+  const current = await prisma.transaction.findUnique({
+    where: { id: String(req.params.id) }, select: { status: true },
+  });
+  if (current?.status === 'pending_review') {
+    res.status(409).json({ success: false, message: 'Resolve the ticket payment with the payment provider before changing its record.' });
+    return;
+  }
   const transaction = await prisma.transaction.update({
     where: { id: String(req.params.id) },
     data: { status },

@@ -3,7 +3,7 @@ import { queueEmail } from '../lib/emailQueue';
 import { packageSubscriptionTemplate, ticketPurchaseTemplate } from '../lib/emailTemplates';
 import { createDonationRecordsForTransaction, preflightDonationWallets } from '../lib/donationCompletion';
 import { getEffectiveDonationDonor } from '../lib/donationMemberMatching';
-import { createEventTicketWithUniqueNumber } from '../lib/eventTickets';
+import { finalizeTicketPayment, TicketPaymentReviewError } from '../lib/eventTicketCategories';
 import {
   assertPaystackMatchesPendingTransaction,
   clearStalePaystackPending,
@@ -23,7 +23,7 @@ export type PaystackCompletionType = 'package_subscription' | 'event_ticket' | '
 export type PaystackCompletionResult = {
   type: PaystackCompletionType;
   reference: string;
-  status: 'completed' | 'already_processed' | 'failed' | 'ignored';
+  status: 'completed' | 'already_processed' | 'failed' | 'ignored' | 'pending_review';
   callbackParams?: Record<string, string | number | boolean | null | undefined>;
 };
 
@@ -282,6 +282,7 @@ async function completeEventTicket(txData: any, traceId: string, metadata: any):
   const existingTransaction = await prisma.transaction.findFirst({ where: { reference } });
   if (existingTransaction) {
     console.log(`[${traceId}] Event ticket already processed: ${existingTransaction.id}`);
+    if (existingTransaction.status === 'pending_review') return { type: 'event_ticket', reference, status: 'pending_review' };
     await clearStalePaystackPending(reference, null, traceId);
     const isGuest = metadata.isGuest === 'true' || metadata.isGuest === true;
     return {
@@ -313,9 +314,21 @@ async function completeEventTicket(txData: any, traceId: string, metadata: any):
   const pendingMetadata = parseMetadata(pendingTx.metadata);
   const amount = txData.amount / 100;
   const { effectiveUserId, effectiveIsGuest } = getEffectiveDonationDonor(pendingTx, pendingMetadata);
-  const transaction = await prisma.transaction.create({
-    data: {
-      userId: effectiveUserId || metadata.userId || null,
+  const quantity = pendingTx.ticketQuantity ?? pendingMetadata.quantity ?? 1;
+  const event = await prisma.event.findUnique({ where: { id: pendingMetadata.eventId }, include: { church: true } });
+  const isGuest = pendingMetadata.isGuest === true;
+  const user = isGuest ? null : await prisma.user.findUnique({ where: { id: pendingTx.userId! } });
+  if (!event) throw new Error('Event for this ticket order was not found');
+  const { transaction, tickets } = await finalizeTicketPayment(pendingTx, pendingMetadata.ticketSnapshot, quantity, {
+      churchId: pendingTx.churchId || pendingMetadata.churchId || event!.churchId,
+      userId: isGuest ? null : pendingTx.userId,
+      status: 'confirmed',
+      isGuest,
+      guestName: isGuest ? pendingMetadata.guestName : null,
+      guestEmail: isGuest ? pendingMetadata.guestEmail : null,
+      guestPhone: isGuest ? pendingMetadata.guestPhone : null,
+  }, {
+      userId: effectiveUserId || null,
       churchId: pendingTx.churchId,
       eventId: pendingMetadata.eventId,
       type: 'event_ticket',
@@ -348,7 +361,6 @@ async function completeEventTicket(txData: any, traceId: string, metadata: any):
       guestName: effectiveIsGuest ? pendingMetadata.guestName : null,
       guestEmail: effectiveIsGuest ? pendingMetadata.guestEmail : null,
       guestPhone: effectiveIsGuest ? pendingMetadata.guestPhone : null,
-    },
   });
 
   recordPaymentEvent(pendingMetadata.gateway || 'paystack', pendingTx.type || 'event_ticket', 'completed', eventTicketPaymentLogMeta(traceId, pendingTx, pendingMetadata, {
@@ -358,22 +370,7 @@ async function completeEventTicket(txData: any, traceId: string, metadata: any):
     gatewayCharge: transaction.gatewayCharge,
   }));
 
-  const quantity = pendingMetadata.quantity || 1;
-  const event = await prisma.event.findUnique({ where: { id: pendingMetadata.eventId }, include: { church: true } });
-  const isGuest = pendingMetadata.isGuest === true;
-  const user = isGuest ? null : await prisma.user.findUnique({ where: { id: pendingTx.userId! } });
-
-  for (let i = 0; i < quantity; i++) {
-    const ticket = await createEventTicketWithUniqueNumber(event!, {
-      churchId: pendingTx.churchId || pendingMetadata.churchId || event!.churchId,
-      userId: isGuest ? null : pendingTx.userId,
-      transactionId: transaction.id,
-      status: 'confirmed',
-      isGuest,
-      guestName: isGuest ? pendingMetadata.guestName : null,
-      guestEmail: isGuest ? pendingMetadata.guestEmail : null,
-      guestPhone: isGuest ? pendingMetadata.guestPhone : null,
-    });
+  for (const ticket of tickets) {
 
     const attendeeName = isGuest ? pendingMetadata.guestName : `${user!.firstName} ${user!.lastName}`;
     const emailTo = isGuest ? pendingMetadata.guestEmail : user!.email;
@@ -381,13 +378,14 @@ async function completeEventTicket(txData: any, traceId: string, metadata: any):
 
     const ticketPDF = await generateTicketPDF({
       ticketNumber: ticket.ticketNumber,
+      categoryName: ticket.categoryName,
       eventTitle: event.title,
       eventDate: new Date(event.date).toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }),
       eventEndDate: new Date(event.endDate || event.date).toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }),
       eventLocation: event.location,
       attendeeName,
       churchName: event.church.name,
-      amount: pendingMetadata.baseAmount,
+      amount: ticket.unitPriceMinor == null ? pendingMetadata.baseAmount / quantity : ticket.unitPriceMinor / 100,
       currency: txData.currency,
     });
     const receiptPDF = await generateReceiptPDF({
@@ -413,6 +411,7 @@ async function completeEventTicket(txData: any, traceId: string, metadata: any):
       emailTo,
       `Ticket Confirmation - ${event.title}`,
       ticketPurchaseTemplate({
+        categoryName: ticket.categoryName,
         firstName: isGuest ? pendingMetadata.guestName.split(' ')[0] : user!.firstName,
         eventTitle: event.title,
         ticketNumber: ticket.ticketNumber,
@@ -433,8 +432,6 @@ async function completeEventTicket(txData: any, traceId: string, metadata: any):
     );
   }
 
-  await prisma.event.update({ where: { id: pendingMetadata.eventId }, data: { ticketsSold: { increment: quantity } } });
-  await prisma.pendingTransaction.delete({ where: { id: pendingTx.id } });
 
   return {
     type: 'event_ticket',
@@ -563,7 +560,12 @@ export async function completePaystackPayment(txData: any, traceId: string): Pro
       return completePackageSubscription(txData, traceId, metadata);
     }
     if (type === 'event_ticket') {
-      return completeEventTicket(txData, traceId, metadata);
+      try {
+        return await completeEventTicket(txData, traceId, metadata);
+      } catch (error) {
+        if (error instanceof TicketPaymentReviewError) return { type, reference, status: 'pending_review' };
+        throw error;
+      }
     }
     if (type === 'donation') {
       return completeDonation(txData, traceId, metadata);
@@ -575,7 +577,7 @@ export async function completePaystackPayment(txData: any, traceId: string): Pro
 }
 
 export function buildPaystackCallbackUrl(result: PaystackCompletionResult, frontendUrl = process.env.FRONTEND_URL || ''): string {
-  const status = result.status === 'failed' ? 'failed' : 'success';
+  const status = result.status === 'pending_review' ? 'review' : result.status === 'failed' ? 'failed' : 'success';
   const params = new URLSearchParams({
     reference: result.reference,
     status,

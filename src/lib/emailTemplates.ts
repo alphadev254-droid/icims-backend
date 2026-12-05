@@ -32,7 +32,7 @@ const getBaseStyle = () => `
 
 const getChurchHeader = (churchName?: string) => churchName ? `
   <div class="church-header">
-    <h1>${churchName}</h1>
+    <h1>${escapeHtml(churchName)}</h1>
   </div>
 ` : '';
 
@@ -388,6 +388,7 @@ export const ticketPurchaseTemplate = (data: {
   firstName: string; 
   eventTitle: string; 
   ticketNumber: string; 
+  categoryName?: string | null;
   amount: number; 
   currency: string;
   eventDate: string;
@@ -406,16 +407,17 @@ export const ticketPurchaseTemplate = (data: {
       <h1>Ticket Confirmation</h1>
     </div>
     <div class="content">
-      <h2>Hello ${data.firstName},</h2>
-      <p>Your ticket has been purchased successfully!</p>
+      <h2>Hello ${escapeHtml(data.firstName)},</h2>
+      <p>Your event ticket is confirmed.</p>
       
       <div class="info-box">
         <h3>Event Details</h3>
-        <p><strong>Event:</strong> ${data.eventTitle}</p>
-        <p><strong>Date:</strong> ${data.eventDate} - ${data.eventEndDate}</p>
-        <p><strong>Location:</strong> ${data.eventLocation}</p>
-        <p><strong>Ticket Number:</strong> ${data.ticketNumber}</p>
-        <p><strong>Amount Paid:</strong> ${data.currency} ${data.amount.toLocaleString()}</p>
+        <p><strong>Event:</strong> ${escapeHtml(data.eventTitle)}</p>
+        <p><strong>Date:</strong> ${escapeHtml(data.eventDate)} - ${escapeHtml(data.eventEndDate)}</p>
+        <p><strong>Location:</strong> ${escapeHtml(data.eventLocation)}</p>
+        <p><strong>Ticket Number:</strong> ${escapeHtml(data.ticketNumber)}</p>
+        <p><strong>Category:</strong> ${escapeHtml(data.categoryName || 'Standard')}</p>
+        <p><strong>Ticket price:</strong> ${data.amount === 0 ? 'Free' : `${escapeHtml(data.currency)} ${data.amount.toLocaleString()}`}</p>
       </div>
       
       <p>Open the attached ticket and show its QR code at the entrance. Keep your ticket number handy for manual check-in.</p>

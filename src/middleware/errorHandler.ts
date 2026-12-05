@@ -1,7 +1,18 @@
 import { Request, Response, NextFunction } from 'express';
+import { Prisma } from '@prisma/client';
 import { displayName, logger, maskEmail } from '../utils/logger';
+import { TicketSaleError } from '../lib/eventTicketCategories';
 
 export function errorHandler(err: Error, _req: Request, res: Response, _next: NextFunction): void {
+  if (err instanceof TicketSaleError) {
+    res.status(err.status).json({ success: false, message: err.message });
+    return;
+  }
+  if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002' &&
+      String(err.meta?.target).includes('evt_cat_event_name_uq')) {
+    res.status(409).json({ success: false, message: 'Each ticket category must have a unique name.' });
+    return;
+  }
   logger.error('unhandled_error', {
     requestId: _req.requestId,
     method: _req.method,
@@ -18,5 +29,5 @@ export function errorHandler(err: Error, _req: Request, res: Response, _next: Ne
     errorMessage: err.message,
     errorStack: err.stack,
   });
-  res.status(500).json({ success: false, message: err.message || 'Internal server error' });
+  res.status(500).json({ success: false, message: 'Internal server error' });
 }

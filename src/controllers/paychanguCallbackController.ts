@@ -5,7 +5,7 @@ import { createDonationRecordsForTransaction } from '../lib/donationCompletion';
 import { queueEmail } from '../lib/emailQueue';
 import { packageSubscriptionTemplate } from '../lib/emailTemplates';
 import { generateReceiptPDF } from '../lib/receiptPDF';
-import { createEventTicketWithUniqueNumber } from '../lib/eventTickets';
+import { finalizeTicketPayment, TicketPaymentReviewError, verifyPaychanguTicketAmount } from '../lib/eventTicketCategories';
 import { activateSubscriptionFromInvoice, applyPackagePaymentToInvoices } from '../services/packageInvoiceService';
 import { handleCompletedPackagePayment } from '../services/referralService';
 import { getEffectiveDonationDonor } from '../lib/donationMemberMatching';
@@ -75,12 +75,12 @@ export async function paychanguCallback(req: Request, res: Response): Promise<vo
 
     const completedTx = await prisma.transaction.findFirst({
       where: { reference: String(tx_ref) },
-      select: { type: true, isGuest: true, guestEmail: true, guestName: true, baseAmount: true, currency: true, reference: true, eventId: true },
+      select: { type: true, status: true, isGuest: true, guestEmail: true, guestName: true, baseAmount: true, currency: true, reference: true, eventId: true },
     });
     if (completedTx) {
       console.log(`[${traceId}] Already processed (Transaction) — redirecting`);
       const params = new URLSearchParams({
-        status: 'success', type: completedTx.type, reference: String(tx_ref),
+        status: completedTx.status === 'pending_review' ? 'review' : 'success', type: completedTx.type, reference: String(tx_ref),
         ...(completedTx.isGuest && { isGuest: 'true', guestEmail: completedTx.guestEmail || '', guestName: completedTx.guestName || '', amount: String(completedTx.baseAmount || ''), currency: completedTx.currency || '', eventId: completedTx.eventId || '' }),
       });
       res.redirect(`${FRONTEND_URL}/payment/callback?${params.toString()}`);
@@ -112,6 +112,7 @@ export async function paychanguCallback(req: Request, res: Response): Promise<vo
     }
 
     const metadata = pendingTx.metadata ? JSON.parse(pendingTx.metadata) : {};
+    if (pendingTx.type === 'event_ticket' && metadata.ticketSnapshot) verifyPaychanguTicketAmount(verifyResponse.data.data, pendingTx);
     const gatewayTrace = buildGatewayTrace(metadata, req.query, verifyResponse.data);
     const checkoutData = getPaychanguCheckoutData(verifyResponse.data);
     console.log(`[${traceId}] PendingTx type: ${pendingTx.type}, isGuest: ${metadata.isGuest}, metadata:`, metadata);
@@ -228,14 +229,14 @@ if (pendingTx.type === 'event_ticket') {
 
   const existingTx = await prisma.transaction.findFirst({
     where: { reference: String(tx_ref) },
-    select: { type: true, isGuest: true, guestEmail: true, guestName: true, baseAmount: true, currency: true, eventId: true },
+    select: { type: true, status: true, isGuest: true, guestEmail: true, guestName: true, baseAmount: true, currency: true, eventId: true },
   });
 
   if (existingTx) {
     console.log(`[${traceId}] Already processed — redirecting`);
     await prisma.pendingTransaction.delete({ where: { id: pendingTx.id } }).catch(() => {});
     const params = new URLSearchParams({
-      status: 'success', type: 'event_ticket', reference: String(tx_ref),
+      status: existingTx.status === 'pending_review' ? 'review' : 'success', type: 'event_ticket', reference: String(tx_ref),
       ...(existingTx.isGuest && {
         isGuest: 'true',
         guestEmail: existingTx.guestEmail || '',
@@ -251,8 +252,20 @@ if (pendingTx.type === 'event_ticket') {
 
   // Not yet processed — create records
   const { effectiveUserId, effectiveIsGuest } = getEffectiveDonationDonor(pendingTx, metadata);
-  const transaction = await prisma.transaction.create({
-    data: {
+  const quantity = pendingTx.ticketQuantity ?? metadata.quantity ?? 1;
+  const event = await prisma.event.findUnique({ where: { id: metadata.eventId }, include: { church: true } });
+  const user = metadata.isGuest ? null : await prisma.user.findUnique({ where: { id: pendingTx.userId! } });
+  const isGuestTicket = metadata.isGuest === true;
+  if (!event) throw new Error('Event for this ticket order was not found');
+  const { tickets } = await finalizeTicketPayment(pendingTx, metadata.ticketSnapshot, quantity, {
+      churchId: pendingTx.churchId || metadata.churchId || event!.churchId,
+      userId: isGuestTicket ? null : pendingTx.userId,
+      status: 'confirmed',
+      isGuest: isGuestTicket,
+      guestName: isGuestTicket ? metadata.guestName : null,
+      guestEmail: isGuestTicket ? metadata.guestEmail : null,
+      guestPhone: isGuestTicket ? metadata.guestPhone : null,
+  }, {
       userId: effectiveUserId,
       churchId: pendingTx.churchId,
       eventId: metadata.eventId,
@@ -283,25 +296,9 @@ if (pendingTx.type === 'event_ticket') {
       guestName: effectiveIsGuest ? metadata.guestName : null,
       guestEmail: effectiveIsGuest ? metadata.guestEmail : null,
       guestPhone: effectiveIsGuest ? metadata.guestPhone : null,
-    },
   });
 
-  const quantity = metadata.quantity || 1;
-  const event = await prisma.event.findUnique({ where: { id: metadata.eventId }, include: { church: true } });
-  const user = metadata.isGuest ? null : await prisma.user.findUnique({ where: { id: pendingTx.userId! } });
-  const isGuestTicket = metadata.isGuest === true;
-
-  for (let i = 0; i < quantity; i++) {
-    const ticket = await createEventTicketWithUniqueNumber(event!, {
-      churchId: pendingTx.churchId || metadata.churchId || event!.churchId,
-      userId: isGuestTicket ? null : pendingTx.userId,
-      transactionId: transaction.id,
-      status: 'confirmed',
-      isGuest: isGuestTicket,
-      guestName: isGuestTicket ? metadata.guestName : null,
-      guestEmail: isGuestTicket ? metadata.guestEmail : null,
-      guestPhone: isGuestTicket ? metadata.guestPhone : null,
-    });
+  for (const ticket of tickets) {
     const ticketNumber = ticket.ticketNumber;
 
     const attendeeName = isGuestTicket ? metadata.guestName : `${user!.firstName} ${user!.lastName}`;
@@ -312,13 +309,14 @@ if (pendingTx.type === 'event_ticket') {
       const { ticketPurchaseTemplate } = await import('../lib/emailTemplates');
       const ticketPDF = await generateTicketPDF({
         ticketNumber,
+        categoryName: ticket.categoryName,
         eventTitle: event.title,
         eventDate: new Date(event.date).toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }),
         eventEndDate: new Date(event.endDate || event.date).toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }),
         eventLocation: event.location,
         attendeeName,
         churchName: event.church.name,
-        amount: metadata.baseAmount,
+        amount: ticket.unitPriceMinor == null ? metadata.baseAmount / quantity : ticket.unitPriceMinor / 100,
         currency: pendingTx.currency,
       });
       const receiptPDF = await generateReceiptPDF({
@@ -343,6 +341,7 @@ if (pendingTx.type === 'event_ticket') {
         emailTo,
         `Ticket Confirmation - ${event.title}`,
         ticketPurchaseTemplate({
+          categoryName: ticket.categoryName,
           firstName: isGuestTicket ? metadata.guestName.split(' ')[0] : user!.firstName,
           eventTitle: event.title,
           ticketNumber,
@@ -364,8 +363,6 @@ if (pendingTx.type === 'event_ticket') {
     }
   }
 
-  await prisma.event.update({ where: { id: metadata.eventId }, data: { ticketsSold: { increment: quantity } } });
-  await prisma.pendingTransaction.delete({ where: { id: pendingTx.id } }).catch(() => {});
 
   const params = new URLSearchParams({
     status: 'success', type: 'event_ticket', reference: String(tx_ref),
@@ -574,6 +571,7 @@ if (pendingTx.type === 'donation') {
 
   } catch (error: any) {
     console.error(`[${traceId}] Callback error:`, error.message);
-    res.redirect(`${FRONTEND_URL}/payment/callback?status=failed&reference=${tx_ref}`);
+    const status = error instanceof TicketPaymentReviewError ? 'review' : 'failed';
+    res.redirect(`${FRONTEND_URL}/payment/callback?status=${status}&reference=${encodeURIComponent(String(tx_ref))}`);
   }
 }

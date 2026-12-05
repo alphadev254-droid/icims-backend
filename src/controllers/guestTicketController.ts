@@ -7,6 +7,7 @@ import { calculatePaymentFees } from '../utils/feeCalculations';
 import { queueEmail } from '../lib/emailQueue';
 import { ticketPurchaseTemplate } from '../lib/emailTemplates';
 import { generateTicketPDF } from '../lib/ticketPDF';
+import { checkTicketStock, issueTickets, reserveTicketPayment, resolveTicketCategory, TicketSaleError, withEventInventory } from '../lib/eventTicketCategories';
 import { hasFeature } from '../lib/packageChecker';
 
 const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY!;
@@ -17,10 +18,11 @@ const FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:8080';
 const guestTicketSchema = z.object({
   eventId: z.string().min(1, 'Event ID required'),
   churchId: z.string().optional(),
-  guestName: z.string().min(1, 'Full name required'),
-  guestEmail: z.string().email('Valid email required'),
-  guestPhone: z.string().optional(),
-  quantity: z.number().int().positive().default(1),
+  guestName: z.string().trim().min(1, 'Full name required').max(120).regex(/^[^\x00-\x1F\x7F]*$/),
+  guestEmail: z.string().trim().max(191).email('Valid email required'),
+  guestPhone: z.string().trim().max(40).regex(/^[+\d ().-]*$/).optional(),
+  categoryId: z.string().min(1).max(191).optional(),
+  quantity: z.number().int().positive().max(50).default(1),
 });
 
 async function eventOwnerHasFeature(eventId: string, featureName: string): Promise<boolean> {
@@ -51,50 +53,6 @@ function resolveTicketChurchId(event: { churchId: string; linkedChurches?: Array
   return { churchId: event.churchId };
 }
 
-function buildTicketNumber(event: { title: string; date: Date | string }, sequence: number): string {
-  const eventDate = new Date(event.date).toISOString().slice(0, 10).replace(/-/g, '');
-  const eventPrefix = event.title.replace(/\s+/g, '').substring(0, 6).toUpperCase();
-  return `${eventPrefix}-${eventDate}-${String(sequence).padStart(6, '0')}`;
-}
-
-function isUniqueTicketNumberError(error: unknown): boolean {
-  const target = (error as { meta?: { target?: unknown } }).meta?.target;
-  return typeof error === 'object'
-    && error !== null
-    && 'code' in error
-    && (error as { code?: string }).code === 'P2002'
-    && (
-      (Array.isArray(target) && target.includes('ticketNumber'))
-      || (typeof target === 'string' && target.includes('ticketNumber'))
-    );
-}
-
-async function createGuestTicketWithUniqueNumber(event: any, data: any) {
-  const latestTicket = await prisma.eventTicket.findFirst({
-    where: { eventId: event.id },
-    orderBy: { createdAt: 'desc' },
-    select: { ticketNumber: true },
-  });
-  const latestSequence = Number(latestTicket?.ticketNumber.match(/-(\d+)$/)?.[1] ?? 0);
-  const countSequence = await prisma.eventTicket.count({ where: { eventId: event.id } });
-  const nextSequence = Math.max(latestSequence, countSequence) + 1;
-
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    try {
-      return await prisma.eventTicket.create({
-        data: {
-          ...data,
-          eventId: event.id,
-          ticketNumber: buildTicketNumber(event, nextSequence + attempt),
-        },
-      });
-    } catch (error) {
-      if (!isUniqueTicketNumberError(error) || attempt === 4) throw error;
-    }
-  }
-
-  throw new Error('Unable to generate a unique ticket number');
-}
 
 export async function getTransactionByReference(req: Request, res: Response): Promise<void> {
   const { reference } = req.params;
@@ -169,11 +127,17 @@ export async function getTransactionByReference(req: Request, res: Response): Pr
 }
 
 export async function getGuestTicketFees(req: Request, res: Response): Promise<void> {
-  const { eventId, churchId } = req.query as { eventId: string; churchId?: string };
-  if (!eventId) {
-    res.status(400).json({ success: false, message: 'eventId required' });
+  const query = z.object({
+    eventId: z.string().min(1).max(191),
+    churchId: z.string().min(1).max(191).optional(),
+    categoryId: z.string().min(1).max(191).optional(),
+    quantity: z.coerce.number().int().min(1).max(50).default(1),
+  }).safeParse(req.query);
+  if (!query.success) {
+    res.status(400).json({ success: false, message: 'Select a valid event, category and quantity.' });
     return;
   }
+  const { eventId, churchId, categoryId, quantity } = query.data;
 
   const event = await prisma.event.findUnique({
     where: { id: eventId },
@@ -183,11 +147,12 @@ export async function getGuestTicketFees(req: Request, res: Response): Promise<v
     res.status(404).json({ success: false, message: 'Event not found' });
     return;
   }
-  if (!(await eventOwnerHasFeature(event.id, 'event_online_payments'))) {
+  if (!event.allowPublicTicketing || !(await eventOwnerHasFeature(event.id, 'event_online_payments'))) {
     res.status(403).json({ success: false, message: featureUnavailableMessage('event_online_payments') });
     return;
   }
-  if (!event.ticketPrice) {
+  const { snapshot } = await resolveTicketCategory(prisma, eventId, categoryId);
+  if (snapshot.unitPriceMinor === 0) {
     res.status(400).json({ success: false, message: 'Event has no ticket price' });
     return;
   }
@@ -201,7 +166,8 @@ export async function getGuestTicketFees(req: Request, res: Response): Promise<v
   const gateway = await getPaymentGatewayByChurch(resolved.churchId);
   const currency = getCurrency(gateway);
   const gatewayCountry = getGatewayCountry(gateway);
-  const fees = calculatePaymentFees(event.ticketPrice, gatewayCountry);
+  if (snapshot.categoryId && currency !== snapshot.ticketCurrency) throw new TicketSaleError(400, 'The selected payment method does not support this ticket currency.');
+  const fees = calculatePaymentFees(snapshot.unitPriceMinor * quantity / 100, gatewayCountry);
 
   res.json({
     success: true,
@@ -226,7 +192,7 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
     return;
   }
 
-  const { eventId, churchId: requestedChurchId, guestName, guestEmail, guestPhone, quantity } = parsed.data;
+  const { eventId, churchId: requestedChurchId, guestName, guestEmail, guestPhone, quantity, categoryId } = parsed.data;
 
   const event = await prisma.event.findUnique({
     where: { id: eventId },
@@ -268,11 +234,6 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
     res.status(400).json({ success: false, message: 'Ticket sales have ended' });
     return;
   }
-  if (event.totalTickets && event.ticketsSold + quantity > event.totalTickets) {
-    res.status(400).json({ success: false, message: 'Not enough tickets available' });
-    return;
-  }
-
   // ── Free event: create ticket directly, no payment gateway ──────────────────
   const resolved = resolveTicketChurchId(event, requestedChurchId);
   if (resolved.error || !resolved.churchId) {
@@ -281,8 +242,9 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
   }
   const selectedChurch = event.linkedChurches.find(link => link.churchId === resolved.churchId)?.church || event.church;
 
-  if (event.isFree) {
-    await handleFreeGuestTicket({ event, selectedChurch, guestName, guestEmail, guestPhone: guestPhone || null, quantity, traceId, res });
+  const { snapshot } = await resolveTicketCategory(prisma, eventId, categoryId);
+  if (snapshot.unitPriceMinor === 0) {
+    await handleFreeGuestTicket({ event, categoryId, selectedChurch, guestName, guestEmail, guestPhone: guestPhone || null, quantity, traceId, res });
     return;
   }
 
@@ -294,16 +256,12 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
   const gateway = await getPaymentGatewayByChurch(resolved.churchId);
   const currency = getCurrency(gateway);
   const gatewayCountry = getGatewayCountry(gateway);
-  const baseAmount = event.ticketPrice! * quantity;
-  const fees = calculatePaymentFees(baseAmount, gatewayCountry);
-
-  console.log(`[${traceId}] Gateway: ${gateway}, Fees:`, fees);
-
   const expiresAt = new Date();
   expiresAt.setMinutes(expiresAt.getMinutes() + 30);
 
-  const pendingTx = await prisma.pendingTransaction.create({
-    data: {
+  const pendingTx = await reserveTicketPayment(eventId, categoryId, quantity, choice => {
+    const fees = calculatePaymentFees(choice.unitPriceMinor * quantity / 100, gatewayCountry);
+    return {
       amount: fees.totalAmount,
       currency,
       userId: null,
@@ -318,6 +276,7 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
         churchName: selectedChurch?.name,
         eventTitle: event.title,
         quantity,
+        ticketSnapshot: choice,
         baseAmount: fees.baseAmount,
         convenienceFee: fees.convenienceFee,
         systemFeeAmount: fees.systemFeeAmount,
@@ -330,8 +289,9 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
         guestEmail,
         guestPhone: guestPhone || null,
       }),
-    },
+    };
   });
+  const fees = JSON.parse(pendingTx.metadata!);
 
   console.log(`[${traceId}] PendingTransaction created: ${pendingTx.id}`);
 
@@ -343,9 +303,10 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
 }
 
 async function handleFreeGuestTicket({
-  event, selectedChurch, guestName, guestEmail, guestPhone, quantity, traceId, res,
+  event, categoryId, selectedChurch, guestName, guestEmail, guestPhone, quantity, traceId, res,
 }: {
   event: any;
+  categoryId?: string;
   selectedChurch: { id?: string; name: string } | null;
   guestName: string;
   guestEmail: string;
@@ -357,16 +318,15 @@ async function handleFreeGuestTicket({
   const FRONTEND_URL = process.env.FRONTEND_URL || 'http://localhost:8080';
   const ticketNumbers: string[] = [];
 
-  // One ticket per email per event
-  const existing = await prisma.eventTicket.findFirst({
-    where: { eventId: event.id, guestEmail, isGuest: true },
-  });
-  if (existing) {
-    res.status(409).json({ success: false, message: 'A ticket for this email already exists for this event' });
-    return;
-  }
-  for (let i = 0; i < quantity; i++) {
-    const ticket = await createGuestTicketWithUniqueNumber(event, {
+  const tickets = await withEventInventory(event.id, async db => {
+    const { event: currentEvent, snapshot, capacity } = await resolveTicketCategory(db, event.id, categoryId);
+    if (!currentEvent.allowPublicTicketing || snapshot.unitPriceMinor > 0) throw new TicketSaleError(409, 'This selection is no longer available as a free ticket.');
+    const existing = await db.eventTicket.findFirst({
+      where: { eventId: event.id, categoryId: snapshot.categoryId, guestEmail, isGuest: true, status: { not: 'cancelled' } },
+    });
+    if (existing) throw new TicketSaleError(409, 'A ticket in this category already exists for this email.');
+    await checkTicketStock(db, event.id, currentEvent.totalTickets, snapshot.categoryId, capacity, quantity);
+    return issueTickets(db, currentEvent, snapshot, quantity, {
       churchId: selectedChurch?.id || event.churchId,
       userId: null,
       transactionId: null,
@@ -376,6 +336,8 @@ async function handleFreeGuestTicket({
       guestEmail,
       guestPhone,
     });
+  });
+  for (const ticket of tickets) {
     const ticketNumber = ticket.ticketNumber;
 
     ticketNumbers.push(ticketNumber);
@@ -385,6 +347,7 @@ async function handleFreeGuestTicket({
 
     const ticketPDF = await generateTicketPDF({
       ticketNumber,
+      categoryName: ticket.categoryName,
       eventTitle: event.title,
       eventDate: eventDateStr,
       eventEndDate: eventEndDateStr,
@@ -401,6 +364,7 @@ async function handleFreeGuestTicket({
       guestEmail,
       `Free Ticket - ${event.title}`,
       ticketPurchaseTemplate({
+        categoryName: ticket.categoryName,
         firstName: guestName.split(' ')[0],
         eventTitle: event.title,
         ticketNumber,
@@ -415,11 +379,6 @@ async function handleFreeGuestTicket({
       [{ filename: `ticket-${ticketNumber}.pdf`, content: ticketPDF }]
     );
   }
-
-  await prisma.event.update({
-    where: { id: event.id },
-    data: { ticketsSold: { increment: quantity } },
-  });
 
   console.log(`[${traceId}] Free guest ticket(s) created: ${ticketNumbers.join(', ')}`);
 
@@ -453,6 +412,7 @@ async function initiatePaystackGuestPayment(
       email: guestEmail,
       amount: amountInKobo,
       currency: 'KES',
+      reference: pendingTx.reference,
       callback_url: `${BACKEND_URL}/api/payments/verify`,
       metadata: {
         ...metadata,
@@ -494,7 +454,9 @@ async function initiatePaystackGuestPayment(
       },
     });
   } catch (error: any) {
-    await prisma.pendingTransaction.delete({ where: { id: pendingTx.id } }).catch(() => {});
+    if (error.response?.status >= 400 && error.response?.status < 500) {
+      await prisma.pendingTransaction.deleteMany({ where: { id: pendingTx.id } }).catch(() => {});
+    }
     console.error(`[${traceId}] Paystack error:`, error.message);
     res.status(500).json({ success: false, message: error.response?.data?.message || 'Failed to initialize payment' });
   }
@@ -511,7 +473,7 @@ async function initiatePaychanguGuestPayment(
   res: Response
 ): Promise<void> {
   const PAYCHANGU_SECRET_KEY = process.env.PAYCHANGU_SECRET_KEY!;
-  const tx_ref = `GUEST-TKT-${Date.now()}`;
+  const tx_ref = pendingTx.reference;
 
   try {
     const paychanguPayload = {
@@ -558,7 +520,9 @@ async function initiatePaychanguGuestPayment(
       },
     });
   } catch (error: any) {
-    await prisma.pendingTransaction.delete({ where: { id: pendingTx.id } }).catch(() => {});
+    if (error.response?.status >= 400 && error.response?.status < 500) {
+      await prisma.pendingTransaction.deleteMany({ where: { id: pendingTx.id } }).catch(() => {});
+    }
     console.error(`[${traceId}] Paychangu error:`, error.message);
     res.status(500).json({ success: false, message: error.response?.data?.message || 'Failed to initialize payment' });
   }

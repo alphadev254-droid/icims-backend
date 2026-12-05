@@ -2016,6 +2016,10 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
     res.status(400).json({ success: false, message: 'This ticket has been cancelled' });
     return;
   }
+  if (ticket.status !== 'confirmed' && ticket.status !== 'used') {
+    res.status(400).json({ success: false, message: 'This ticket is awaiting confirmation.' });
+    return;
+  }
   if (ticket.churchId && !(await attendanceAcceptsChurch(attendance, ticket.churchId))) {
     res.status(403).json({ success: false, message: 'This ticket belongs to a church not linked to this attendance' });
     return;
@@ -2027,7 +2031,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
     include: {
       user: { select: { firstName: true, lastName: true, email: true, phone: true, memberType: true, gender: true, dateOfBirth: true } },
       sourceChurch: { select: { id: true, name: true } },
-      eventTicket: { select: { id: true, ticketNumber: true, church: { select: { id: true, name: true } } } },
+      eventTicket: { select: { id: true, ticketNumber: true, categoryName: true, church: { select: { id: true, name: true } } } },
     },
   });
   if (existingByTicket) {
@@ -2057,7 +2061,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
       include: {
         user: { select: { firstName: true, lastName: true, email: true, phone: true, memberType: true, gender: true, dateOfBirth: true } },
         sourceChurch: { select: { id: true, name: true } },
-        eventTicket: { select: { id: true, ticketNumber: true, church: { select: { id: true, name: true } } } },
+        eventTicket: { select: { id: true, ticketNumber: true, categoryName: true, church: { select: { id: true, name: true } } } },
       },
     });
     if (existingMember) {
@@ -2065,7 +2069,11 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
         where: { id: ticket.id },
         data: { attended: true, attendedAt: ticket.attendedAt || new Date() },
       }).catch(() => {});
-      res.json({ success: true, data: existingMember, alreadyCheckedIn: true });
+      res.json({
+        success: true,
+        data: { ...existingMember, eventTicket: { id: ticket.id, ticketNumber: ticket.ticketNumber, categoryName: ticket.categoryName, church: ticket.church } },
+        alreadyCheckedIn: true,
+      });
       return;
     }
 
@@ -2081,7 +2089,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
         include: {
           user: { select: { firstName: true, lastName: true, email: true, phone: true, memberType: true, gender: true, dateOfBirth: true } },
           sourceChurch: { select: { id: true, name: true } },
-          eventTicket: { select: { id: true, ticketNumber: true, church: { select: { id: true, name: true } } } },
+          eventTicket: { select: { id: true, ticketNumber: true, categoryName: true, church: { select: { id: true, name: true } } } },
         },
       });
       await (tx as any).eventTicket.update({
@@ -2112,7 +2120,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
       },
       include: {
         sourceChurch: { select: { id: true, name: true } },
-        eventTicket: { select: { id: true, ticketNumber: true, church: { select: { id: true, name: true } } } },
+        eventTicket: { select: { id: true, ticketNumber: true, categoryName: true, church: { select: { id: true, name: true } } } },
       },
     });
     await (tx as any).eventTicket.update({

@@ -403,6 +403,7 @@ model Event {
   program        Program?
   linkedChurches EventChurch[]
   tickets        EventTicket[]
+  ticketCategories EventTicketCategory[]
   reminders      ReminderCache[]
 
   @@index([churchId, date])
@@ -622,6 +623,22 @@ model EventChurch {
   @@map("event_churches")
 }
 
+model EventTicketCategory {
+  id          String   @id @default(cuid())
+  eventId     String
+  name        String   @db.VarChar(80)
+  nameKey     String   @db.VarChar(80)
+  description String?  @db.VarChar(300)
+  priceMinor  Int
+  capacity    Int?
+  archivedAt DateTime?
+  event       Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  tickets     EventTicket[]
+
+  @@unique([eventId, nameKey], map: "evt_cat_event_name_uq")
+  @@map("event_ticket_categories")
+}
+
 model EventTicket {
   id            String    @id @default(cuid())
   ticketNumber  String    @unique
@@ -629,6 +646,10 @@ model EventTicket {
   churchId      String?
   userId        String? // null for guest tickets
   transactionId String?
+  categoryId String?
+  categoryName String? @db.VarChar(80)
+  unitPriceMinor Int?
+  ticketCurrency String? @db.VarChar(3)
   status        String    @default("confirmed") // reserved | confirmed | cancelled | used
   isManual      Boolean   @default(false) // true if created manually by admin
   isGuest       Boolean   @default(false)
@@ -645,10 +666,12 @@ model EventTicket {
   user                   User?                   @relation(fields: [userId], references: [id])
   transaction            Transaction?            @relation(fields: [transactionId], references: [id])
   attendanceParticipants AttendanceParticipant[]
+  category EventTicketCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull, map: "evt_ticket_category_fk")
 
   @@index([eventId, userId])
   @@index([churchId])
   @@index([isGuest])
+  @@index([categoryId, status], map: "evt_ticket_category_status_idx")
   @@map("event_tickets")
 }
 
@@ -728,6 +751,8 @@ model PendingTransaction {
   userId    String?
   churchId  String
   eventId   String?
+  ticketCategoryId String?
+  ticketQuantity Int?
   type      String   @default("event_ticket")
   metadata  String?  @db.Text
   createdAt DateTime @default(now())
@@ -739,6 +764,7 @@ model PendingTransaction {
   @@index([status])
   @@index([expiresAt])
   @@index([reference])
+  @@index([eventId, status, expiresAt], map: "pending_evt_stock_idx")
   @@map("pending_transactions")
 }
 

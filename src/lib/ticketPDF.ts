@@ -5,6 +5,7 @@ import puppeteer, { type Browser } from 'puppeteer';
 import { toDataURL } from 'qrcode';
 
 let browserPromise: Promise<Browser> | null = null;
+const escapeHtml = (value: string) => value.replace(/[&<>"']/g, character => `&#${character.charCodeAt(0)};`);
 
 async function getBrowser(): Promise<Browser> {
   if (!browserPromise) {
@@ -29,6 +30,7 @@ async function getBrowser(): Promise<Browser> {
 
 export async function generateTicketPDF(ticketData: {
   ticketNumber: string;
+  categoryName?: string | null;
   eventTitle: string;
   eventDate: string;
   eventEndDate: string;
@@ -72,33 +74,34 @@ export async function generateTicketPDF(ticketData: {
 <body>
   <div class="ticket">
     <div class="header">
-      <h1>${ticketData.churchName}</h1>
+      <h1>${escapeHtml(ticketData.churchName)}</h1>
       <p>Event Ticket</p>
     </div>
     <div class="content">
-      <h2 style="color: #111827; margin-bottom: 20px; text-align: center;">${ticketData.eventTitle}</h2>
+      <h2 style="color: #111827; margin-bottom: 20px; text-align: center;">${escapeHtml(ticketData.eventTitle)}</h2>
       
       <div class="ticket-number">
-        <h2>${ticketData.ticketNumber}</h2>
+        <h2>${escapeHtml(ticketData.ticketNumber)}</h2>
         <p>Ticket Number</p>
+        <p><strong>${escapeHtml(ticketData.categoryName || 'Standard')}</strong></p>
       </div>
       
       <div class="details">
         <div class="detail-row">
           <span class="detail-label">Attendee</span>
-          <span class="detail-value">${ticketData.attendeeName}</span>
+          <span class="detail-value">${escapeHtml(ticketData.attendeeName)}</span>
         </div>
         <div class="detail-row">
           <span class="detail-label">Event Date</span>
-          <span class="detail-value">${ticketData.eventDate} - ${ticketData.eventEndDate}</span>
+          <span class="detail-value">${escapeHtml(ticketData.eventDate)} - ${escapeHtml(ticketData.eventEndDate)}</span>
         </div>
         <div class="detail-row">
           <span class="detail-label">Location</span>
-          <span class="detail-value">${ticketData.eventLocation}</span>
+          <span class="detail-value">${escapeHtml(ticketData.eventLocation)}</span>
         </div>
         <div class="detail-row">
           <span class="detail-label">Amount Paid</span>
-          <span class="detail-value">${ticketData.currency} ${ticketData.amount.toLocaleString()}</span>
+          <span class="detail-value">${escapeHtml(ticketData.currency)} ${ticketData.amount.toLocaleString()}</span>
         </div>
       </div>
       
@@ -109,7 +112,7 @@ export async function generateTicketPDF(ticketData: {
     </div>
     <div class="footer">
       <p>This is your official event ticket</p>
-      <p>&copy; ${new Date().getFullYear()} ${ticketData.churchName}</p>
+      <p>&copy; ${new Date().getFullYear()} ${escapeHtml(ticketData.churchName)}</p>
     </div>
   </div>
 </body>

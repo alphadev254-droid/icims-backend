@@ -6,6 +6,7 @@ import { getPaymentGateway, getCurrency, getGatewayCountry } from '../utils/gate
 import { calculatePaymentFees } from '../utils/feeCalculations';
 import { recordPaymentEvent } from '../middleware/metrics';
 import { displayName, maskEmail, maskPhone } from '../utils/logger';
+import { reserveTicketPayment } from '../lib/eventTicketCategories';
 
 const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY!;
 const PAYSTACK_BASE_URL = process.env.PAYSTACK_BASE_URL || 'https://api.paystack.co';
@@ -36,7 +37,8 @@ function ticketPaymentLogMeta(traceId: string, pendingTx: any, metadata: any = {
 
 const purchaseTicketSchema = z.object({
   eventId: z.string().min(1, 'Event ID required'),
-  quantity: z.number().int().positive().default(1),
+  categoryId: z.string().min(1).max(191).optional(),
+  quantity: z.number().int().positive().max(50).default(1),
 });
 
 export async function initiateTicketPurchase(req: Request, res: Response): Promise<void> {
@@ -45,7 +47,6 @@ export async function initiateTicketPurchase(req: Request, res: Response): Promi
   
   console.log(`[${traceId}] ========== TICKET PURCHASE INITIATED ==========`);
   console.log(`[${traceId}] User ID: ${userId}`);
-  console.log(`[${traceId}] Request body:`, req.body);
   
   if (!userId) {
     res.status(401).json({ success: false, message: 'Not authenticated' });
@@ -58,7 +59,7 @@ export async function initiateTicketPurchase(req: Request, res: Response): Promi
     return;
   }
 
-  const { eventId, quantity } = parsed.data;
+  const { eventId, quantity, categoryId } = parsed.data;
 
   const user = await prisma.user.findUnique({ where: { id: userId } });
   if (!user) {
@@ -81,16 +82,6 @@ export async function initiateTicketPurchase(req: Request, res: Response): Promi
     return;
   }
 
-  if (event.isFree) {
-    res.status(400).json({ success: false, message: 'Free events do not require payment' });
-    return;
-  }
-
-  if (event.totalTickets && event.ticketsSold + quantity > event.totalTickets) {
-    res.status(400).json({ success: false, message: 'Not enough tickets available' });
-    return;
-  }
-
   const allowedChurchIds = event.linkedChurches?.length ? event.linkedChurches.map(link => link.churchId) : [event.churchId];
   const ticketChurchId = user.churchId || event.churchId;
   if (!allowedChurchIds.includes(ticketChurchId)) {
@@ -98,8 +89,6 @@ export async function initiateTicketPurchase(req: Request, res: Response): Promi
     return;
   }
 
-  const baseAmount = event.ticketPrice! * quantity;
-  
   // Determine gateway using existing function (handles member → church → ministryAdmin → country)
   const gateway = await getPaymentGateway(userId);
   const currency = getCurrency(gateway);
@@ -107,17 +96,13 @@ export async function initiateTicketPurchase(req: Request, res: Response): Promi
   
   console.log(`[${traceId}] Gateway: ${gateway}, Country: ${gatewayCountry}, Currency: ${currency}`);
   
-  // Calculate fees
-  const fees = calculatePaymentFees(baseAmount, gatewayCountry);
-  
-  console.log(`[${traceId}] Fees - Base: ${fees.baseAmount}, Convenience: ${fees.convenienceFee}, Tax: ${fees.systemFeeAmount}, Total: ${fees.totalAmount}`);
-
   // Create pending transaction
   const expiresAt = new Date();
   expiresAt.setMinutes(expiresAt.getMinutes() + 30);
 
-  const pendingTx = await prisma.pendingTransaction.create({
-    data: {
+  const pendingTx = await reserveTicketPayment(eventId, categoryId, quantity, snapshot => {
+    const fees = calculatePaymentFees(snapshot.unitPriceMinor * quantity / 100, gatewayCountry);
+    return {
       amount: fees.totalAmount,
       currency,
       userId,
@@ -133,6 +118,7 @@ export async function initiateTicketPurchase(req: Request, res: Response): Promi
         userId,
         userName: displayName(user.firstName, user.lastName),
         quantity,
+        ticketSnapshot: snapshot,
         baseAmount: fees.baseAmount,
         convenienceFee: fees.convenienceFee,
         systemFeeAmount: fees.systemFeeAmount,
@@ -141,8 +127,9 @@ export async function initiateTicketPurchase(req: Request, res: Response): Promi
         gateway,
         gatewayCountry,
       }),
-    },
+    };
   });
+  const fees = JSON.parse(pendingTx.metadata!);
 
   console.log(`[${traceId}] Pending transaction created: ${pendingTx.id}`);
 
@@ -180,6 +167,7 @@ async function initiatePaystackTicketPayment(
       email: user.email,
       amount: amountInKobo,
       currency: 'KES',
+      reference: pendingTx.reference,
       callback_url: `${BACKEND_URL}/api/payments/verify`,
       metadata: {
         ...metadata,
@@ -235,7 +223,9 @@ async function initiatePaystackTicketPayment(
       gatewayStatus: error.response?.status,
       errorMessage: error.message,
     }));
-    await prisma.pendingTransaction.delete({ where: { id: pendingTx.id } }).catch(() => {});
+    if (error.response?.status >= 400 && error.response?.status < 500) {
+      await prisma.pendingTransaction.deleteMany({ where: { id: pendingTx.id } }).catch(() => {});
+    }
     console.error(`[${traceId}] Paystack error:`, error.message);
     res.status(500).json({
       success: false,
@@ -255,7 +245,7 @@ async function initiatePaychanguTicketPayment(
   console.log(`[${traceId}] Routing to Paychangu`);
   
   const PAYCHANGU_SECRET_KEY = process.env.PAYCHANGU_SECRET_KEY!;
-  const tx_ref = `TKT-${Date.now()}`;
+  const tx_ref = pendingTx.reference;
 
   try {
     const paychanguPayload = {
@@ -318,7 +308,9 @@ async function initiatePaychanguTicketPayment(
       gatewayStatus: error.response?.status,
       errorMessage: error.message,
     }));
-    await prisma.pendingTransaction.delete({ where: { id: pendingTx.id } }).catch(() => {});
+    if (error.response?.status >= 400 && error.response?.status < 500) {
+      await prisma.pendingTransaction.deleteMany({ where: { id: pendingTx.id } }).catch(() => {});
+    }
     console.error(`[${traceId}] Paychangu error:`, error.message);
     res.status(500).json({
       success: false,

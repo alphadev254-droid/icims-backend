@@ -12,7 +12,7 @@ import { syncLegacyMinistryWithdrawal, syncLegacyPlatformWithdrawal } from '../s
 import { queuePaymentProcessing } from '../lib/paymentQueue';
 import { recordPaymentEvent, recordWithdrawalEvent } from '../middleware/metrics';
 import { maskEmail, maskPhone } from '../utils/logger';
-import { createEventTicketWithUniqueNumber } from '../lib/eventTickets';
+import { finalizeTicketPayment, verifyPaychanguTicketAmount } from '../lib/eventTicketCategories';
 import { activateSubscriptionFromInvoice, applyPackagePaymentToInvoices } from '../services/packageInvoiceService';
 import { handleCompletedPackagePayment } from '../services/referralService';
 import { markReferrerPayoutCompleted, markReferrerPayoutFailed } from '../services/referrerPayoutService';
@@ -286,6 +286,7 @@ export async function processPaychanguPayment(payload: any, traceId: string): Pr
     if (pendingTx.type === 'package_subscription') {
       await processPaychanguSubscription(pendingTx, metadata, payload, traceId, verifyResponse.data);
     } else if (pendingTx.type === 'event_ticket') {
+      if (metadata.ticketSnapshot) verifyPaychanguTicketAmount(verifyResponse.data.data, pendingTx);
       await processPaychanguTicket(pendingTx, metadata, payload, traceId, verifyResponse.data);
     } else if (pendingTx.type === 'donation') {
       await processPaychanguDonation(pendingTx, metadata, payload, traceId, verifyResponse.data);
@@ -405,8 +406,20 @@ async function processPaychanguTicket(pendingTx: any, metadata: any, payload: an
   const checkoutData = getPaychanguCheckoutData(verifyPayload, payload);
   const gatewayTrace = buildGatewayTrace(metadata, payload, verifyPayload);
   const { effectiveUserId, effectiveIsGuest } = getEffectiveDonationDonor(pendingTx, metadata);
-  const transaction = await prisma.transaction.create({
-    data: {
+  const quantity = pendingTx.ticketQuantity ?? metadata.quantity ?? 1;
+  const event = await prisma.event.findUnique({ where: { id: metadata.eventId }, include: { church: true } });
+  const user = metadata.isGuest ? null : await prisma.user.findUnique({ where: { id: pendingTx.userId! } });
+  const isGuest = metadata.isGuest === true;
+  if (!event) throw new Error('Event for this ticket order was not found');
+  const { transaction, tickets } = await finalizeTicketPayment(pendingTx, metadata.ticketSnapshot, quantity, {
+      churchId: pendingTx.churchId || metadata.churchId || event!.churchId,
+      userId: isGuest ? null : pendingTx.userId,
+      status: 'confirmed',
+      isGuest,
+      guestName: isGuest ? metadata.guestName : null,
+      guestEmail: isGuest ? metadata.guestEmail : null,
+      guestPhone: isGuest ? metadata.guestPhone : null,
+  }, {
       userId: effectiveUserId,
       churchId: pendingTx.churchId,
       eventId: metadata.eventId,
@@ -437,26 +450,11 @@ async function processPaychanguTicket(pendingTx: any, metadata: any, payload: an
       guestName: effectiveIsGuest ? metadata.guestName : null,
       guestEmail: effectiveIsGuest ? metadata.guestEmail : null,
       guestPhone: effectiveIsGuest ? metadata.guestPhone : null,
-    },
   });
+
   console.log(`[${traceId}] Transaction created: ${transaction.id}`);
 
-  const quantity = metadata.quantity || 1;
-  const event = await prisma.event.findUnique({ where: { id: metadata.eventId }, include: { church: true } });
-  const user = metadata.isGuest ? null : await prisma.user.findUnique({ where: { id: pendingTx.userId! } });
-  const isGuest = metadata.isGuest === true;
-
-  for (let i = 0; i < quantity; i++) {
-    const ticket = await createEventTicketWithUniqueNumber(event!, {
-      churchId: pendingTx.churchId || metadata.churchId || event!.churchId,
-      userId: isGuest ? null : pendingTx.userId,
-      transactionId: transaction.id,
-      status: 'confirmed',
-      isGuest,
-      guestName: isGuest ? metadata.guestName : null,
-      guestEmail: isGuest ? metadata.guestEmail : null,
-      guestPhone: isGuest ? metadata.guestPhone : null,
-    });
+  for (const ticket of tickets) {
     const ticketNumber = ticket.ticketNumber;
 
     const attendeeName = isGuest ? metadata.guestName : `${user!.firstName} ${user!.lastName}`;
@@ -465,13 +463,14 @@ async function processPaychanguTicket(pendingTx: any, metadata: any, payload: an
     if (event && emailTo) {
       const ticketPDF = await generateTicketPDF({
         ticketNumber,
+        categoryName: ticket.categoryName,
         eventTitle: event.title,
         eventDate: new Date(event.date).toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }),
         eventEndDate: new Date(event.endDate || event.date).toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }),
         eventLocation: event.location,
         attendeeName,
         churchName: event.church.name,
-        amount: metadata.baseAmount,
+        amount: ticket.unitPriceMinor == null ? metadata.baseAmount / quantity : ticket.unitPriceMinor / 100,
         currency: pendingTx.currency,
       });
       const receiptPDF = await generateReceiptPDF({
@@ -496,6 +495,7 @@ async function processPaychanguTicket(pendingTx: any, metadata: any, payload: an
         emailTo,
         `Ticket Confirmation - ${event.title}`,
         ticketPurchaseTemplate({
+          categoryName: ticket.categoryName,
           firstName: isGuest ? metadata.guestName.split(' ')[0] : user!.firstName,
           eventTitle: event.title,
           ticketNumber,
@@ -517,7 +517,6 @@ async function processPaychanguTicket(pendingTx: any, metadata: any, payload: an
     }
   }
 
-  await prisma.event.update({ where: { id: metadata.eventId }, data: { ticketsSold: { increment: quantity } } });
   console.log(`[${traceId}] ✅ Ticket processing complete`);
 }
 

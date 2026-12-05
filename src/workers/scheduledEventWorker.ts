@@ -959,7 +959,7 @@ export async function materializeUpcomingEventDrafts() {
   for (const occurrence of occurrences) {
     const source = await prisma.event.findUnique({
       where: { id: occurrence.sourceId },
-      include: { linkedChurches: { select: { churchId: true } } },
+      include: { linkedChurches: { select: { churchId: true } }, ticketCategories: true },
     });
     if (!source) continue;
     const id = randomUUID();
@@ -980,6 +980,9 @@ export async function materializeUpcomingEventDrafts() {
         createdById: source.createdById, publicationStatus: 'draft', publishAt: occurrence.occurrenceStartAt,
         publishedAt: null, recordType: 'scheduled_occurrence', sourceEventId: source.id,
         scheduledOccurrenceId: occurrence.occurrenceId,
+        ticketCategories: {
+          create: source.ticketCategories.map(({ id, eventId, ...category }) => category),
+        },
         linkedChurches: { create: source.linkedChurches.map(link => ({ churchId: link.churchId })) },
       },
     });

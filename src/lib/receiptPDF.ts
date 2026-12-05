@@ -1,5 +1,7 @@
 import puppeteer from 'puppeteer';
 
+const escapeHtml = (value: string) => value.replace(/[&<>"']/g, character => `&#${character.charCodeAt(0)};`);
+
 export async function generateReceiptPDF(receiptData: {
   receiptNumber: string;
   type: 'package_subscription' | 'donation' | 'event_ticket';
@@ -49,40 +51,40 @@ export async function generateReceiptPDF(receiptData: {
     
     <div class="content">
       <div class="receipt-number">
-        <h2>${receiptData.receiptNumber}</h2>
+        <h2>${escapeHtml(receiptData.receiptNumber)}</h2>
         <p>Receipt Number</p>
       </div>
       
       <div class="amount-section">
         <div class="label">Amount Paid</div>
-        <div class="amount">${receiptData.currency} ${receiptData.amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+        <div class="amount">${escapeHtml(receiptData.currency)} ${receiptData.amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
       </div>
       
       <div class="details">
         <div class="detail-row">
           <span class="detail-label">Customer Name</span>
-          <span class="detail-value">${receiptData.customerName}</span>
+          <span class="detail-value">${escapeHtml(receiptData.customerName)}</span>
         </div>
         <div class="detail-row">
           <span class="detail-label">Email</span>
-          <span class="detail-value">${receiptData.customerEmail}</span>
+          <span class="detail-value">${escapeHtml(receiptData.customerEmail)}</span>
         </div>
         <div class="detail-row">
           <span class="detail-label">Payment Date</span>
-          <span class="detail-value">${receiptData.paidAt}</span>
+          <span class="detail-value">${escapeHtml(receiptData.paidAt)}</span>
         </div>
         <div class="detail-row">
           <span class="detail-label">Payment Method</span>
-          <span class="detail-value">${receiptData.paymentMethod}</span>
+          <span class="detail-value">${escapeHtml(receiptData.paymentMethod)}</span>
         </div>
         <div class="detail-row">
           <span class="detail-label">Description</span>
-          <span class="detail-value">${receiptData.description}</span>
+          <span class="detail-value">${escapeHtml(receiptData.description)}</span>
         </div>
         ${receiptData.itemDetails?.map(item => `
         <div class="detail-row">
-          <span class="detail-label">${item.label}</span>
-          <span class="detail-value">${item.value}</span>
+          <span class="detail-label">${escapeHtml(item.label)}</span>
+          <span class="detail-value">${escapeHtml(item.value)}</span>
         </div>
         `).join('') || ''}
       </div>

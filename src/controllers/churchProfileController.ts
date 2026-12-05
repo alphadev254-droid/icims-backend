@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { z } from 'zod';
 import prisma from '../lib/prisma';
+import { withCategoryAvailability } from '../lib/eventTicketCategories';
 import { hasFeature } from '../lib/packageChecker';
 import { queueEmail } from '../lib/emailQueue';
 import { visitRequestTemplate } from '../lib/emailTemplates';
@@ -503,6 +504,7 @@ export async function getPublicProfile(req: Request, res: Response): Promise<voi
       id: true, title: true, description: true, date: true, endDate: true,
       time: true, location: true, imageUrl: true, isFree: true,
       ticketPrice: true, currency: true, requiresTicket: true, scopeType: true,
+      ticketCategories: { select: { id: true, name: true, description: true, priceMinor: true, capacity: true, archivedAt: true }, orderBy: { name: 'asc' } },
       church: { select: { id: true, name: true } },
       linkedChurches: { select: { churchId: true, church: { select: { id: true, name: true } } } },
     },
@@ -529,7 +531,7 @@ export async function getPublicProfile(req: Request, res: Response): Promise<voi
     orderBy: { createdAt: 'desc' },
     take: 100,
   });
-  const publicEvents = events.map(event => {
+  const publicEvents = (await withCategoryAvailability(events)).map(event => {
     const availableChurches = event.linkedChurches.length > 0
       ? event.linkedChurches
           .filter(link => churchIds.includes(link.churchId))
