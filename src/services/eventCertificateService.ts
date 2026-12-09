@@ -67,16 +67,29 @@ export async function setCurrentEventDay(eventId: string, key: string, present: 
 }
 
 export async function cleanCertificateTemplate(source: Buffer) {
-  const original = await PDFDocument.load(source);
-  if (original.getPageCount() !== 1) throw new Error('Upload a one-page PDF.');
-  const oldPage = original.getPage(0);
-  const { width, height } = oldPage.getSize();
-  if (!width || !height || width > 2500 || height > 2500 || oldPage.getRotation().angle % 360 !== 0) {
-    throw new Error('Upload an unrotated PDF with a standard print size.');
-  }
   const output = await PDFDocument.create();
-  const background = await output.embedPage(oldPage);
-  output.addPage([width, height]).drawPage(background);
+  let background: Awaited<ReturnType<typeof output.embedPng>> | Awaited<ReturnType<typeof output.embedJpg>>;
+  if (source.length >= 24 && source.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+    const width = source.readUInt32BE(16);
+    const height = source.readUInt32BE(20);
+    if (!width || !height || width > 12000 || height > 12000 || width * height > 40_000_000) {
+      throw new Error('Image dimensions exceed the certificate template limit.');
+    }
+    background = await output.embedPng(source);
+  } else if (source.length >= 3 && source[0] === 0xff && source[1] === 0xd8 && source[2] === 0xff) {
+    background = await output.embedJpg(source);
+  } else {
+    throw new Error('Upload a PNG or JPG image.');
+  }
+  const dimensions = background.scale(1);
+  if (!dimensions.width || !dimensions.height || dimensions.width > 12000 || dimensions.height > 12000 || dimensions.width * dimensions.height > 40_000_000) {
+    throw new Error('Image dimensions exceed the certificate template limit.');
+  }
+  // Keep a consistent print size while preserving the uploaded image's aspect ratio.
+  const scale = 842 / Math.max(dimensions.width, dimensions.height);
+  const width = dimensions.width * scale;
+  const height = dimensions.height * scale;
+  output.addPage([width, height]).drawImage(background, { x: 0, y: 0, width, height });
   return Buffer.from(await output.save());
 }
 

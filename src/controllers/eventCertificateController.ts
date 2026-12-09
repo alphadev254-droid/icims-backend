@@ -58,7 +58,7 @@ export async function saveCertificateConfig(req: Request, res: Response) {
   let template: Buffer | undefined;
   if (req.file) {
     try { template = await cleanCertificateTemplate(req.file.buffer); }
-    catch { throw new TicketSaleError(422, 'Upload a valid, one-page PDF in its original orientation.'); }
+    catch { throw new TicketSaleError(422, 'Upload a valid PNG or JPG image under 4 MB.'); }
   }
   await withEventInventory(event.id, async db => {
     const current = await db.eventCertificateConfig.findUnique({ where: { eventId: event.id } });
