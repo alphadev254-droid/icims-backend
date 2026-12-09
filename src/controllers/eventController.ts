@@ -65,7 +65,7 @@ const baseEventSchema = z.object({
   type: z.enum(['service', 'meeting', 'conference', 'outreach', 'fellowship']),
   status: z.enum(['upcoming', 'ongoing', 'completed', 'cancelled']).optional().default('upcoming'),
   attendeeCount: z.number().optional().default(0),
-  churchId: z.string().min(1, 'Church ID required'),
+  churchId: z.string().trim().max(191).optional(),
   requiresTicket: z.boolean().optional().default(false),
   isFree: z.boolean().optional().default(true),
   ticketPrice: z.number().finite().min(0).max(20_000_000).nullable().optional(),
@@ -87,10 +87,15 @@ const baseEventSchema = z.object({
   recurrenceRule: recurrenceRuleSchema,
 });
 
-const eventSchema = baseEventSchema.refine(data => new Date(data.endDate) >= new Date(data.date), {
-  message: 'End date must be on or after start date',
-  path: ['endDate'],
-});
+const eventSchema = baseEventSchema
+  .refine(data => data.scopeType !== 'one_church' || Boolean(data.churchId), {
+    message: 'Church ID required',
+    path: ['churchId'],
+  })
+  .refine(data => new Date(data.endDate) >= new Date(data.date), {
+    message: 'End date must be on or after start date',
+    path: ['endDate'],
+  });
 
 const bookTicketSchema = z.object({
   eventId: z.string().min(1),
