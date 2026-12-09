@@ -14,6 +14,7 @@ export const layoutField = z.object({
   x: z.number().min(0).max(1),
   y: z.number().min(0).max(1),
   size: z.number().int().min(8).max(96),
+  width: z.number().min(0.04).max(1).optional(),
   align: z.enum(['left', 'center', 'right']),
 });
 
@@ -109,12 +110,14 @@ export async function renderCertificate(
       try { font.encodeText(char); return char; } catch { return '?'; }
     }).join('');
     const x = page.getWidth() * field.x;
-    const maxWidth = field.align === 'center' ? Math.min(x, page.getWidth() - x) * 2
+    const availableWidth = field.align === 'center' ? Math.min(x, page.getWidth() - x) * 2
       : field.align === 'right' ? x : page.getWidth() - x;
+    const maxWidth = Math.min(availableWidth, field.width ? field.width * page.getWidth() : availableWidth);
     const size = Math.min(field.size, Math.max(1, maxWidth - 4) / Math.max(1, font.widthOfTextAtSize(safeText, 1)));
     const width = font.widthOfTextAtSize(safeText, size);
+    const boxLeft = field.align === 'center' ? x - maxWidth / 2 : field.align === 'right' ? x - maxWidth : x;
     page.drawText(safeText, {
-      x: x - (field.align === 'center' ? width / 2 : field.align === 'right' ? width : 0),
+      x: boxLeft + (field.align === 'center' ? (maxWidth - width) / 2 : field.align === 'right' ? maxWidth - width : 0),
       y: page.getHeight() * (1 - field.y) - size * 0.35,
       size, font, color: rgb(0, 0, 0),
     });
