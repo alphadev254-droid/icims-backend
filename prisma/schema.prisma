@@ -405,6 +405,9 @@ model Event {
   tickets        EventTicket[]
   ticketCategories EventTicketCategory[]
   reminders      ReminderCache[]
+  certificateConfig EventCertificateConfig?
+  certificates EventCertificate[]
+  attendanceDays EventAttendanceDay[]
 
   @@index([churchId, date])
   @@index([scopeType])
@@ -413,6 +416,48 @@ model Event {
   @@index([recordType])
   @@index([sourceEventId])
   @@map("events")
+}
+
+model EventCertificateConfig {
+  eventId     String   @id
+  enabled     Boolean  @default(false)
+  eligibility String  @default("any")
+  template    Bytes?   @db.MediumBlob
+  nameField   Json?
+  daysField   Json?
+  finalizedAt DateTime?
+  event       Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@map("event_certificate_configs")
+}
+
+model EventAttendanceDay {
+  eventId     String
+  attendeeKey String
+  day         String @db.Char(10)
+  event       Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@id([eventId, attendeeKey, day])
+  @@map("event_attendance_days")
+}
+
+model EventCertificate {
+  id            String    @id @default(cuid())
+  eventId       String
+  attendeeKey   String
+  userId        String?
+  recipientName String
+  email         String?
+  daysAttended  Int
+  eventDays     Int
+  downloadToken String    @unique @db.Char(64)
+  emailedAt     DateTime?
+  issuedAt      DateTime  @default(now())
+  event         Event     @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@unique([eventId, attendeeKey], map: "event_certificates_recipient_key")
+  @@index([eventId, emailedAt])
+  @@map("event_certificates")
 }
 
 model Service {

@@ -38,6 +38,7 @@ export interface EmailJobData {
   emailType: string;
   programNotificationId?: string;
   campaignRecipientId?: string;
+  eventCertificateId?: string;
 }
 
 // Create queue
@@ -105,6 +106,13 @@ export const emailWorker = new Worker<EmailJobData>(
       });
     }
 
+    if (job.data.eventCertificateId) {
+      await prisma.eventCertificate.updateMany({
+        where: { id: job.data.eventCertificateId, emailedAt: null },
+        data: { emailedAt: new Date() },
+      });
+    }
+
     console.log(`[BullMQ] ✅ Job ${job.id} completed`);
     return { sent: true, to, subject };
   },
@@ -151,6 +159,13 @@ emailWorker.on('failed', async (job, err) => {
       console.error('[BullMQ] Could not record campaign email failure:', updateError);
     }
   }
+  if (job?.data.eventCertificateId && job.attemptsMade >= (job.opts.attempts ?? 1)) {
+    try {
+      await job.remove();
+    } catch (removeError) {
+      console.error('[BullMQ] Could not release failed certificate email for retry:', removeError);
+    }
+  }
 });
 
 emailWorker.on('error', (err) => {
@@ -167,7 +182,9 @@ export async function queueEmailBull(
   subject: string,
   html: string,
   attachmentsOrType?: any[] | string,
-  emailType?: string
+  emailType?: string,
+  jobId?: string,
+  eventCertificateId?: string,
 ): Promise<void> {
   // Handle overloaded parameters (match old API)
   let attachments: any[] | undefined;
@@ -197,8 +214,10 @@ export async function queueEmailBull(
       html,
       attachments: encodedAttachments,
       emailType: type,
+      ...(eventCertificateId ? { eventCertificateId } : {}),
     },
     {
+      ...(jobId ? { jobId, removeOnComplete: { age: 7 * 24 * 60 * 60 } } : {}),
       priority: type === 'password_reset' || type === 'email_verification' ? 1 : type === 'registration' ? 2 : 5, // Higher priority = faster processing
     }
   );

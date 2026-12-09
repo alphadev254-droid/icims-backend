@@ -1,4 +1,7 @@
 import { Router } from 'express';
+import multer from 'multer';
+import { simpleRateLimit } from '../middleware/simpleRateLimit';
+import { downloadLinkedCertificate, downloadOwnCertificate, downloadStaffCertificate, getCertificateConfig, getOwnCertificate, listEventAttendanceDays, listIssuedCertificates, saveCertificateConfig, saveEventAttendanceDay } from '../controllers/eventCertificateController';
 import { getEvents, getEvent, getEventSelect, createEvent, updateEvent, deleteEvent, bookTicket, getMyTickets, getEventTickets, createManualTicket, getManualTicketAffiliations, getUnallocatedTransactions, getTicketTransaction, markAttendance, downloadTicket, cancelTicket, getPublicEvent } from '../controllers/eventController';
 import { authenticate, authorizeAnyPermission, authorizePermission } from '../middleware/auth';
 import { requireFeature } from '../middleware/packageCheck';
@@ -10,8 +13,18 @@ const router = Router();
 
 // Public route (no auth required)
 router.get('/:id/public', getPublicEvent);
+router.get('/certificates/claim/:token', simpleRateLimit({ keyPrefix: 'event_certificate_claim', windowMs: 60_000, max: 30 }), asyncRoute(downloadLinkedCertificate));
 
 router.use(authenticate);
+const certificateTemplateUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 4_000_000, files: 1, fields: 1, fieldSize: 2048 } });
+router.get('/:id/certificate-config', authorizePermission('event_certificates:manage'), asyncRoute(getCertificateConfig));
+router.put('/:id/certificate-config', authorizePermission('event_certificates:manage'), certificateTemplateUpload.single('template'), asyncRoute(saveCertificateConfig));
+router.get('/:id/attendance-days', authorizePermission('attendance:read'), asyncRoute(listEventAttendanceDays));
+router.put('/:id/attendance-days', authorizePermission('attendance:update'), asyncRoute(saveEventAttendanceDay));
+router.get('/:id/my-certificate', asyncRoute(getOwnCertificate));
+router.get('/:id/my-certificate/:certificateId', asyncRoute(downloadOwnCertificate));
+router.get('/:id/certificates', authorizePermission('attendance:read'), authorizePermission('event_certificates:download_any'), asyncRoute(listIssuedCertificates));
+router.get('/:id/certificates/:certificateId', authorizePermission('attendance:read'), authorizePermission('event_certificates:download_any'), asyncRoute(downloadStaffCertificate));
 router.get('/ticket-currency', authorizeAnyPermission(['events:create', 'events:update']), asyncRoute(getEventTicketCurrency));
 
 // Specific routes first (before /:id)

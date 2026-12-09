@@ -436,6 +436,33 @@ export const ticketPurchaseTemplate = (data: {
 </html>
 `;
 
+export const eventCertificateTemplate = (data: {
+  recipientName: string;
+  eventTitle: string;
+  churchName?: string | null;
+  downloadUrl: string;
+}) => `
+<!DOCTYPE html>
+<html>
+<head>${getBaseStyle()}</head>
+<body>
+  <div class="container">
+    ${getChurchHeader(data.churchName || undefined)}
+    <div class="header"><h1>Participation Certificate</h1></div>
+    <div class="content">
+      <h2>Hello ${escapeHtml(data.recipientName)},</h2>
+      <p>Your participation certificate for <strong>${escapeHtml(data.eventTitle)}</strong> is ready.</p>
+      <p>You can download the PDF and print it using the secure link below.</p>
+      <a href="${escapeHtml(data.downloadUrl)}" class="button">Download Certificate</a>
+      <p>If the button does not open, copy this link into your browser:</p>
+      <p style="word-break:break-all">${escapeHtml(data.downloadUrl)}</p>
+    </div>
+    <div class="footer"><p>&copy; ${new Date().getFullYear()} ${escapeHtml(data.churchName || SYSTEM_NAME)}. All rights reserved.</p></div>
+  </div>
+</body>
+</html>
+`;
+
 export const eventCreatedTemplate = (data: {
   firstName: string;
   eventTitle: string;

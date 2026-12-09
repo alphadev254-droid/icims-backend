@@ -1,0 +1,166 @@
+import type { Request, Response } from 'express';
+import { z } from 'zod';
+import prisma from '../lib/prisma';
+import { getAccessibleChurchIds } from '../lib/churchScope';
+import { hasFeature } from '../lib/packageChecker';
+import { TicketSaleError, withEventInventory } from '../lib/eventTicketCategories';
+import {
+  attendeeKey, certificateEventDays, certificateEventInclude, cleanCertificateTemplate, eventCertificateFeature,
+  eventDayForInstant, layoutField, renderCertificate,
+} from '../services/eventCertificateService';
+
+async function scopedEvent(req: Request) {
+  const actor = req.user!;
+  const churchIds = await getAccessibleChurchIds(actor.role ?? 'member', actor.churchId, actor.districts, actor.traditionalAuthorities, actor.regions, actor.userId);
+  const event = await prisma.event.findFirst({
+    where: { id: String(req.params.id), OR: [{ churchId: { in: churchIds } }, { linkedChurches: { some: { churchId: { in: churchIds } } } }] },
+    include: certificateEventInclude,
+  });
+  if (!event) throw new TicketSaleError(404, 'Event not found.');
+  return event;
+}
+
+async function requireEventCertificates(event: Awaited<ReturnType<typeof scopedEvent>>) {
+  if (!event.church.ministryAdminId || !await hasFeature(event.church.ministryAdminId, eventCertificateFeature)) {
+    throw new TicketSaleError(403, 'Event Certificates is unavailable for this event.');
+  }
+}
+
+export async function getCertificateConfig(req: Request, res: Response) {
+  const event = await scopedEvent(req);
+  await requireEventCertificates(event);
+  const config = await prisma.eventCertificateConfig.findUnique({ where: { eventId: event.id } });
+  res.set('Cache-Control', 'private, no-store').json({ success: true, data: {
+    enabled: config?.enabled ?? false,
+    eligibility: config?.eligibility ?? 'any',
+    template: config?.template?.toString('base64') ?? null,
+    nameField: config?.nameField ?? null,
+    daysField: config?.daysField ?? null,
+    finalizedAt: config?.finalizedAt ?? null,
+    eventDays: certificateEventDays(event),
+  } });
+}
+
+export async function saveCertificateConfig(req: Request, res: Response) {
+  const event = await scopedEvent(req);
+  await requireEventCertificates(event);
+  if (event.recordType === 'scheduled_source' || event.status === 'cancelled') throw new TicketSaleError(422, 'Select a specific event that has not been cancelled.');
+  const parsed = z.object({
+    enabled: z.boolean(), eligibility: z.enum(['any', 'all']),
+    nameField: layoutField.nullable(), daysField: layoutField.nullable(),
+  }).safeParse(typeof req.body.settings === 'string' ? parseSettings(req.body.settings) : req.body);
+  if (!parsed.success) throw new TicketSaleError(400, 'Invalid certificate settings.');
+  const settings = parsed.data;
+  const days = certificateEventDays(event);
+  if (!days.length || (settings.enabled && (!settings.nameField || !settings.daysField))) {
+    throw new TicketSaleError(422, 'Position the required fields on the certificate.');
+  }
+  let template: Buffer | undefined;
+  if (req.file) {
+    try { template = await cleanCertificateTemplate(req.file.buffer); }
+    catch { throw new TicketSaleError(422, 'Upload a valid, one-page PDF in its original orientation.'); }
+  }
+  await withEventInventory(event.id, async db => {
+    const current = await db.eventCertificateConfig.findUnique({ where: { eventId: event.id } });
+    if (current?.finalizedAt) throw new TicketSaleError(409, 'Certificate issuance is already finalized for this event.');
+    if (settings.enabled && !template && !current?.template) throw new TicketSaleError(422, 'Upload a certificate template to enable issuance.');
+    const data = {
+      enabled: settings.enabled, eligibility: settings.eligibility, template,
+      ...(settings.nameField ? { nameField: settings.nameField } : {}),
+      ...(settings.daysField ? { daysField: settings.daysField } : {}),
+    };
+    await db.eventCertificateConfig.upsert({ where: { eventId: event.id }, update: data, create: { eventId: event.id, ...data } });
+  });
+  res.json({ success: true });
+}
+
+function parseSettings(json: string): unknown {
+  try { return JSON.parse(json); } catch { return null; }
+}
+
+export async function listEventAttendanceDays(req: Request, res: Response) {
+  const event = await scopedEvent(req);
+  await requireEventCertificates(event);
+  const [checkIns, config] = await Promise.all([
+    prisma.eventAttendanceDay.findMany({ where: { eventId: event.id }, select: { attendeeKey: true, day: true } }),
+    prisma.eventCertificateConfig.findUnique({ where: { eventId: event.id }, select: { finalizedAt: true } }),
+  ]);
+  res.json({ success: true, data: { days: certificateEventDays(event), today: eventDayForInstant(event), checkIns, finalizedAt: config?.finalizedAt } });
+}
+
+export async function saveEventAttendanceDay(req: Request, res: Response) {
+  const event = await scopedEvent(req);
+  await requireEventCertificates(event);
+  const parsed = z.object({ participantId: z.string().max(191).optional(), ticketId: z.string().max(191).optional(),
+    day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), present: z.boolean() }).safeParse(req.body);
+  if (!parsed.success || Boolean(parsed.data.participantId) === Boolean(parsed.data.ticketId)) throw new TicketSaleError(400, 'Select an attendee and event day.');
+  const { participantId, ticketId, day, present } = parsed.data;
+  if (event.status === 'cancelled' || !certificateEventDays(event).includes(day) || day > eventDayForInstant(event)) {
+    throw new TicketSaleError(422, 'Choose an event day that has already started.');
+  }
+  await withEventInventory(event.id, async db => {
+    const config = await db.eventCertificateConfig.findUnique({ where: { eventId: event.id }, select: { finalizedAt: true } });
+    if (config?.finalizedAt) throw new TicketSaleError(409, 'Certificates for this event are finalized.');
+    const participant = participantId ? await db.attendanceParticipant.findFirst({
+      where: { id: participantId, attendance: { eventId: event.id }, status: 'present' },
+      select: { id: true, userId: true, eventTicketId: true },
+    }) : null;
+    const ticket = ticketId ? await db.eventTicket.findFirst({
+      where: { id: ticketId, eventId: event.id, attended: true, status: { in: ['confirmed', 'used'] } },
+      select: { id: true, userId: true, attendanceParticipants: { select: { userId: true }, take: 1 } },
+    }) : null;
+    if (!participant && !ticket) throw new TicketSaleError(404, 'Checked-in attendee not found.');
+    const key = attendeeKey(participant ?? { id: ticket!.id, eventTicketId: ticket!.id, userId: ticket!.userId || ticket!.attendanceParticipants[0]?.userId });
+    const data = { eventId: event.id, attendeeKey: key, day };
+    if (present) await db.eventAttendanceDay.createMany({ data: [data], skipDuplicates: true });
+    else await db.eventAttendanceDay.deleteMany({ where: data });
+  });
+  res.json({ success: true });
+}
+
+export async function listIssuedCertificates(req: Request, res: Response) {
+  const event = await scopedEvent(req);
+  await requireEventCertificates(event);
+  const data = await prisma.eventCertificate.findMany({
+    where: { eventId: event.id }, select: { id: true, attendeeKey: true },
+  });
+  res.json({ success: true, data });
+}
+
+export async function getOwnCertificate(req: Request, res: Response) {
+  const certificate = await prisma.eventCertificate.findFirst({
+    where: { eventId: String(req.params.id), userId: req.user!.userId }, select: { id: true },
+  });
+  res.json({ success: true, data: certificate });
+}
+
+async function sendCertificate(res: Response, where: PrismaCertificateWhere) {
+  const certificate = await prisma.eventCertificate.findFirst({
+    where, include: { event: { select: { certificateConfig: true } } },
+  });
+  const config = certificate?.event.certificateConfig;
+  if (!certificate || !config?.template) throw new TicketSaleError(404, 'Certificate not found.');
+  const output = await renderCertificate(config.template, layoutField.parse(config.nameField),
+    config.daysField ? layoutField.parse(config.daysField) : null,
+    certificate.recipientName, certificate.daysAttended, certificate.eventDays);
+  res.set('Cache-Control', 'private, no-store').type('application/pdf').attachment('participation-certificate.pdf').send(output);
+}
+
+type PrismaCertificateWhere = import('@prisma/client').Prisma.EventCertificateWhereInput;
+
+export async function downloadOwnCertificate(req: Request, res: Response) {
+  await sendCertificate(res, { id: String(req.params.certificateId), eventId: String(req.params.id), userId: req.user!.userId });
+}
+
+export async function downloadStaffCertificate(req: Request, res: Response) {
+  const event = await scopedEvent(req);
+  await requireEventCertificates(event);
+  await sendCertificate(res, { id: String(req.params.certificateId), eventId: event.id });
+}
+
+export async function downloadLinkedCertificate(req: Request, res: Response) {
+  const token = String(req.params.token);
+  if (!/^[0-9a-f]{64}$/.test(token)) throw new TicketSaleError(404, 'Certificate not found.');
+  res.set('Referrer-Policy', 'no-referrer');
+  await sendCertificate(res, { downloadToken: token });
+}

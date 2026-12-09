@@ -1,0 +1,198 @@
+import { randomBytes } from 'node:crypto';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { z } from 'zod';
+import prisma from '../lib/prisma';
+import { hasEventEnded, withEventInventory } from '../lib/eventTicketCategories';
+import { normalizeTimeZone, todayInTimeZone } from '../lib/timezone';
+import { hasFeature } from '../lib/packageChecker';
+import { queueEmail } from '../lib/emailQueue';
+import { eventCertificateTemplate } from '../lib/emailTemplates';
+import type { Prisma } from '@prisma/client';
+
+export const eventCertificateFeature = 'event_certificates';
+export const layoutField = z.object({
+  x: z.number().min(0).max(1),
+  y: z.number().min(0).max(1),
+  size: z.number().int().min(8).max(96),
+  align: z.enum(['left', 'center', 'right']),
+});
+
+export const certificateEventInclude = {
+  church: { select: { ministryAdminId: true, timezone: true, ministryAdmin: { select: { timezone: true } } } },
+  linkedChurches: { select: { churchId: true } },
+} satisfies Prisma.EventInclude;
+type CertificateEvent = Prisma.EventGetPayload<{ include: typeof certificateEventInclude }>;
+
+function eventZone(event: CertificateEvent) {
+  return normalizeTimeZone(event.church.timezone) ?? normalizeTimeZone(event.church.ministryAdmin?.timezone)
+    ?? normalizeTimeZone(process.env.DEFAULT_TIMEZONE) ?? 'UTC';
+}
+
+export function eventDayForInstant(event: CertificateEvent, instant = new Date()) {
+  return todayInTimeZone(eventZone(event), instant).toISOString().slice(0, 10);
+}
+
+export function certificateEventDays(event: CertificateEvent) {
+  const [start, end] = event.recordType === 'scheduled_occurrence'
+    ? [eventDayForInstant(event, event.date), eventDayForInstant(event, new Date(event.endDate.getTime() - 1))]
+    // Direct event dates are stored as UTC-midnight date-only values. Preserve
+    // that calendar date instead of shifting it through the ministry timezone.
+    : [event.date.toISOString().slice(0, 10), event.endDate.toISOString().slice(0, 10)];
+  const days: string[] = [];
+  for (const cursor = new Date(start); days.length < 366 && cursor.toISOString().slice(0, 10) <= end; cursor.setUTCDate(cursor.getUTCDate() + 1)) {
+    days.push(cursor.toISOString().slice(0, 10));
+  }
+  return days.at(-1) === end ? days : [];
+}
+
+export function attendeeKey(attendee: { id: string; userId?: string | null; eventTicketId?: string | null }) {
+  return attendee.userId ? `user:${attendee.userId}` : attendee.eventTicketId ? `ticket:${attendee.eventTicketId}` : `participant:${attendee.id}`;
+}
+
+export async function recordCurrentEventDay(eventId: string, key: string) {
+  await setCurrentEventDay(eventId, key, true);
+}
+
+export async function setCurrentEventDay(eventId: string, key: string, present: boolean) {
+  const event = await prisma.event.findUnique({ where: { id: eventId }, include: certificateEventInclude });
+  if (!event || event.status === 'cancelled' || hasEventEnded(event)) return;
+  const day = eventDayForInstant(event);
+  if (!certificateEventDays(event).includes(day)) return;
+  await withEventInventory(eventId, async db => {
+    const config = await db.eventCertificateConfig.findUnique({ where: { eventId }, select: { finalizedAt: true } });
+    if (config?.finalizedAt) return;
+    if (present) await db.eventAttendanceDay.createMany({ data: [{ eventId, attendeeKey: key, day }], skipDuplicates: true });
+    else await db.eventAttendanceDay.deleteMany({ where: { eventId, attendeeKey: key, day } });
+  });
+}
+
+export async function cleanCertificateTemplate(source: Buffer) {
+  const original = await PDFDocument.load(source);
+  if (original.getPageCount() !== 1) throw new Error('Upload a one-page PDF.');
+  const oldPage = original.getPage(0);
+  const { width, height } = oldPage.getSize();
+  if (!width || !height || width > 2500 || height > 2500 || oldPage.getRotation().angle % 360 !== 0) {
+    throw new Error('Upload an unrotated PDF with a standard print size.');
+  }
+  const output = await PDFDocument.create();
+  const background = await output.embedPage(oldPage);
+  output.addPage([width, height]).drawPage(background);
+  return Buffer.from(await output.save());
+}
+
+export async function renderCertificate(
+  template: Buffer,
+  nameField: z.infer<typeof layoutField>,
+  daysField: z.infer<typeof layoutField> | null,
+  name: string,
+  attended: number,
+  total: number,
+) {
+  const pdf = await PDFDocument.load(template);
+  const page = pdf.getPage(0);
+  const font = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const draw = (text: string, field: z.infer<typeof layoutField>) => {
+    const safeText = Array.from(text.replace(/\s+/g, ' ')).map(char => {
+      try { font.encodeText(char); return char; } catch { return '?'; }
+    }).join('');
+    const x = page.getWidth() * field.x;
+    const maxWidth = field.align === 'center' ? Math.min(x, page.getWidth() - x) * 2
+      : field.align === 'right' ? x : page.getWidth() - x;
+    const size = Math.min(field.size, Math.max(1, maxWidth - 4) / Math.max(1, font.widthOfTextAtSize(safeText, 1)));
+    const width = font.widthOfTextAtSize(safeText, size);
+    page.drawText(safeText, {
+      x: x - (field.align === 'center' ? width / 2 : field.align === 'right' ? width : 0),
+      y: page.getHeight() * (1 - field.y) - size * 0.35,
+      size, font, color: rgb(0, 0, 0),
+    });
+  };
+  draw(name, nameField);
+  if (daysField) draw(`Days attended: ${attended} of ${total}`, daysField);
+  return Buffer.from(await pdf.save());
+}
+
+export async function issueEventCertificates(event: CertificateEvent) {
+  const days = certificateEventDays(event);
+  if (!days.length || event.status === 'cancelled' || !hasEventEnded(event, new Date())) return;
+  await withEventInventory(event.id, async db => {
+    const config = await db.eventCertificateConfig.findUnique({
+      where: { eventId: event.id },
+      select: { enabled: true, finalizedAt: true, eligibility: true, nameField: true, daysField: true },
+    });
+    if (!config?.enabled || config.finalizedAt || !layoutField.safeParse(config.nameField).success
+      || !layoutField.safeParse(config.daysField).success) return;
+
+    const [participants, tickets, checkIns] = await Promise.all([
+      db.attendanceParticipant.findMany({
+        where: { attendance: { eventId: event.id }, status: 'present' },
+        include: { user: { select: { firstName: true, lastName: true, email: true } }, eventTicket: { select: { status: true } } },
+      }),
+      db.eventTicket.findMany({
+        where: { eventId: event.id, attended: true, status: { in: ['confirmed', 'used'] } },
+        include: {
+          user: { select: { firstName: true, lastName: true, email: true } },
+          attendanceParticipants: { select: { id: true }, take: 1 },
+        },
+      }),
+      db.eventAttendanceDay.findMany({ where: { eventId: event.id, day: { in: days } } }),
+    ]);
+    const roster = new Map<string, { userId: string | null; name: string; email: string | null; checkedInAt: Date }>();
+    for (const person of [
+      ...participants.filter(person => person.eventTicket?.status !== 'cancelled'),
+      ...tickets.filter(ticket => !ticket.attendanceParticipants.length).map(ticket => ({ ...ticket, eventTicketId: ticket.id })),
+    ]) {
+      const name = person.user ? `${person.user.firstName} ${person.user.lastName}`.trim() : person.guestName?.trim();
+      if (name) roster.set(attendeeKey(person), {
+        name, email: person.user?.email || person.guestEmail, userId: person.userId,
+        checkedInAt: 'checkedInAt' in person ? person.checkedInAt : person.attendedAt ?? event.date,
+      });
+    }
+    const dayCounts = new Map<string, number>();
+    for (const item of checkIns) dayCounts.set(item.attendeeKey, (dayCounts.get(item.attendeeKey) ?? 0) + 1);
+    const inferredAttendance = [...roster].flatMap(([key, person]) => {
+      if (dayCounts.has(key)) return [];
+      const day = eventDayForInstant(event, person.checkedInAt);
+      return days.includes(day) ? [{ eventId: event.id, attendeeKey: key, day }] : [];
+    });
+    if (inferredAttendance.length) {
+      await db.eventAttendanceDay.createMany({ data: inferredAttendance, skipDuplicates: true });
+      for (const item of inferredAttendance) dayCounts.set(item.attendeeKey, 1);
+    }
+    const certificates = [...roster].flatMap(([key, person]) => {
+      const attended = days.length === 1 ? 1 : dayCounts.get(key) ?? 0;
+      if (!attended || (config.eligibility === 'all' && attended !== days.length)) return [];
+      return [{ eventId: event.id, attendeeKey: key, userId: person.userId, recipientName: person.name,
+        email: person.email, daysAttended: attended, eventDays: days.length, downloadToken: randomBytes(32).toString('hex') }];
+    });
+    if (certificates.length) await db.eventCertificate.createMany({ data: certificates, skipDuplicates: true });
+    await db.eventCertificateConfig.update({ where: { eventId: event.id }, data: { finalizedAt: new Date() } });
+  });
+}
+
+export async function processEventCertificates() {
+  const configs = await prisma.eventCertificateConfig.findMany({
+    where: { enabled: true, finalizedAt: null, event: { endDate: { lte: new Date() }, status: { not: 'cancelled' }, publicationStatus: 'published', recordType: { not: 'scheduled_source' } } },
+    orderBy: { event: { endDate: 'desc' } },
+    include: { event: { include: certificateEventInclude } },
+  });
+  for (const { event } of configs) {
+    try {
+      if (event.church.ministryAdminId && await hasFeature(event.church.ministryAdminId, eventCertificateFeature)) await issueEventCertificates(event);
+    } catch (error) { console.error('[Event certificates] Issue failed for event', event.id, error); }
+  }
+
+  const frontend = process.env.FRONTEND_URL;
+  if (!frontend) return;
+  const pending = await prisma.eventCertificate.findMany({
+    where: { email: { not: null }, emailedAt: null }, orderBy: { issuedAt: 'asc' }, take: 100,
+    select: { id: true, email: true, downloadToken: true, recipientName: true, event: { select: { title: true, church: { select: { name: true } } } } },
+  });
+  for (const item of pending) {
+    try {
+      const link = new URL(`/certificate/${item.downloadToken}`, frontend).href;
+      await queueEmail(item.email!, 'Your event participation certificate',
+        eventCertificateTemplate({ recipientName: item.recipientName, eventTitle: item.event.title, churchName: item.event.church.name, downloadUrl: link }),
+        undefined, 'event_certificate', `event-certificate-${item.id}`, item.id);
+    } catch (error) { console.error('[Event certificates] Could not queue certificate email', item.id, error); }
+  }
+}

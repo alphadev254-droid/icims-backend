@@ -8,6 +8,7 @@ import './workers/reminderCacheWorker';
 import { startScheduledReminderWorker } from './workers/scheduledReminderWorker';
 import { startSubscriptionCron, startKPICron, startWithdrawalReviewCron } from './workers/subscriptionCron';
 import { startEventStatusWorker } from './workers/eventStatusWorker';
+import { startEventCertificateWorker } from './workers/eventCertificateWorker';
 import { startScheduledEventExecutionScanner } from './workers/scheduledEventExecutionScanner';
 import { startScheduledEventReminderScanner } from './workers/scheduledEventReminderScanner';
 import { startPaymentReconciliationWorker } from './workers/paymentReconciliationWorker';
@@ -47,6 +48,7 @@ async function main() {
   startSubscriptionCron();
   startKPICron();
   startEventStatusWorker();
+  startEventCertificateWorker();
   startScheduledEventExecutionScanner();
   startScheduledEventReminderScanner();
   startPaymentReconciliationWorker();

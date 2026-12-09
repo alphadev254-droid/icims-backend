@@ -44,6 +44,7 @@ const FEATURES = [
   { name: 'event_online_payments', displayName: 'Event Online Payments', description: 'Accept online payments for paid event tickets.', category: 'events', sortOrder: 36 },
   { name: 'event_manual_payments', displayName: 'Event Manual Payments', description: 'Record manual cash, bank, mobile money, or other ticket payments.', category: 'events', sortOrder: 37 },
   { name: 'event_ticket_scanning', displayName: 'Event Ticket Scanning', description: 'Scan booked tickets into event attendance records.', category: 'events', sortOrder: 38 },
+  { name: 'event_certificates', displayName: 'Event Certificates', description: 'Issue participation certificates to eligible event attendees.', category: 'events', sortOrder: 39 },
   { name: 'event_reports', displayName: 'Event Reports', description: 'View event ticket lists, attendance summaries, and event exports.', category: 'events', sortOrder: 39 },
 
   // Scheduling Features
@@ -137,6 +138,7 @@ const MODULE_BUNDLES = [
       'event_attendance',
       'event_ticket_scanning',
       'event_reports',
+      'event_certificates',
     ],
   },
   {

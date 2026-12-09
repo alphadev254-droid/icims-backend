@@ -23,6 +23,8 @@ const PERMISSIONS = [
   { name: 'attendance:read', resource: 'attendance', action: 'read' },
   { name: 'attendance:create', resource: 'attendance', action: 'create' },
   { name: 'attendance:update', resource: 'attendance', action: 'update' },
+  { name: 'event_certificates:manage', resource: 'event_certificates', action: 'manage' },
+  { name: 'event_certificates:download_any', resource: 'event_certificates', action: 'download_any' },
   { name: 'attendance:delete', resource: 'attendance', action: 'delete' },
   { name: 'churches:read', resource: 'churches', action: 'read' },
   { name: 'churches:create', resource: 'churches', action: 'create' },

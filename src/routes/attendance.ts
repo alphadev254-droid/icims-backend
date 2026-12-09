@@ -32,8 +32,8 @@ import { asyncRoute } from '../middleware/asyncRoute';
 const router = Router();
 
 router.get('/check-in/:token', getQrCheckInSession);
-router.post('/check-in/:token/member', authenticateOptional, checkInMemberByQr);
-router.post('/check-in/:token/guest', checkInGuestByQr);
+router.post('/check-in/:token/member', authenticateOptional, asyncRoute(checkInMemberByQr));
+router.post('/check-in/:token/guest', asyncRoute(checkInGuestByQr));
 
 router.use(authenticate);
 
@@ -52,9 +52,9 @@ router.put('/:id/qr',                      authorizePermission('attendance:updat
 router.post('/:id/qr/activate',            authorizePermission('attendance:update'), activateAttendanceQr);
 router.post('/:id/qr/close',               authorizePermission('attendance:update'), closeAttendanceQr);
 router.post('/:id/qr/regenerate',          authorizePermission('attendance:update'), regenerateAttendanceQr);
-router.post('/:id/scan-member',            authorizePermission('attendance:update'), scanMemberAttendanceQr);
+router.post('/:id/scan-member',            authorizePermission('attendance:update'), asyncRoute(scanMemberAttendanceQr));
 router.post('/:id/scan-ticket',            requireFeature('event_ticket_scanning'), authorizePermission('attendance:update'), asyncRoute(scanEventTicketAttendance));
-router.post('/:id/scan-visitor',           authorizePermission('attendance:update'), scanVisitorAttendance);
+router.post('/:id/scan-visitor',           authorizePermission('attendance:update'), asyncRoute(scanVisitorAttendance));
 router.get('/:id',                         authorizePermission('attendance:read'),   getAttendanceById);
 router.put('/:id',                         authorizePermission('attendance:update'), updateAttendance);
 router.delete('/:id',                      authorizePermission('attendance:update'), deleteAttendance);

@@ -7,6 +7,7 @@ import { getAccessibleChurchIds } from '../lib/churchScope';
 import { searchActiveMembers } from '../lib/memberSearch';
 import { dateRangeInTimeZone, resolveTimeZone } from '../lib/timezone';
 import { withEventInventory } from '../lib/eventTicketCategories';
+import { attendeeKey, recordCurrentEventDay } from '../services/eventCertificateService';
 
 const visitorSchema = z.object({
   name: z.string().min(1, 'Visitor name required'),
@@ -1814,6 +1815,7 @@ export async function checkInMemberByQr(req: Request, res: Response): Promise<vo
     include: { user: { select: { firstName: true, lastName: true, email: true, phone: true, memberType: true, gender: true, dateOfBirth: true } } },
   });
   if (existing) {
+    if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(existing));
     res.json({ success: true, data: existing, alreadyCheckedIn: true });
     return;
   }
@@ -1835,6 +1837,7 @@ export async function checkInMemberByQr(req: Request, res: Response): Promise<vo
     return created;
   });
 
+  if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(participant));
   res.status(201).json({ success: true, data: participant });
 }
 
@@ -1866,6 +1869,7 @@ export async function checkInGuestByQr(req: Request, res: Response): Promise<voi
     : null;
 
   if (existing) {
+    if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(existing));
     res.json({ success: true, data: existing, alreadyCheckedIn: true });
     return;
   }
@@ -1876,6 +1880,7 @@ export async function checkInGuestByQr(req: Request, res: Response): Promise<voi
       where: { attendanceId_userId: { attendanceId: attendance.id, userId: matchedMember.id } },
     });
     if (existingMember) {
+      if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(existingMember));
       res.json({ success: true, data: existingMember, alreadyCheckedIn: true, matchedMember: true });
       return;
     }
@@ -1883,6 +1888,7 @@ export async function checkInGuestByQr(req: Request, res: Response): Promise<voi
     const participant = await prisma.$transaction((tx) =>
       createMatchedMemberParticipant(tx, attendance.id, matchedMember, 'qr_guest_matched_member')
     );
+    if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(participant));
     res.status(201).json({ success: true, data: participant, matchedMember: true });
     return;
   }
@@ -1916,6 +1922,7 @@ export async function checkInGuestByQr(req: Request, res: Response): Promise<voi
     return created;
   });
 
+  if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(participant));
   res.status(201).json({ success: true, data: participant });
 }
 
@@ -1973,6 +1980,7 @@ export async function scanMemberAttendanceQr(req: Request, res: Response): Promi
   });
 
   if (existing) {
+    if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(existing));
     res.json({ success: true, data: existing, alreadyCheckedIn: true });
     return;
   }
@@ -1994,6 +2002,7 @@ export async function scanMemberAttendanceQr(req: Request, res: Response): Promi
     return created;
   });
 
+  if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(participant));
   res.status(201).json({ success: true, data: participant });
 }
 
@@ -2082,6 +2091,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
       });
       return;
     }
+    if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(existingByTicket));
     res.json({ success: true, data: existingByTicket, alreadyCheckedIn: true });
     return;
   }
@@ -2117,6 +2127,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
         });
         return checkedIn;
       });
+      await recordCurrentEventDay(attendance.eventId, attendeeKey(existingMember));
       res.json({
         success: true,
         data: { ...existingMember, eventTicket: checkedInTicket },
@@ -2151,6 +2162,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
       return created;
     });
 
+    if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(participant));
     res.status(201).json({ success: true, data: participant });
     return;
   }
@@ -2182,6 +2194,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
     return created;
   });
 
+  if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(participant));
   res.status(201).json({ success: true, data: participant });
 }
 
@@ -2214,6 +2227,7 @@ export async function scanVisitorAttendance(req: Request, res: Response): Promis
     : null;
 
   if (existing) {
+    if (access.record.eventId) await recordCurrentEventDay(access.record.eventId, attendeeKey(existing));
     res.json({ success: true, data: existing, alreadyCheckedIn: true });
     return;
   }
@@ -2264,6 +2278,7 @@ export async function scanVisitorAttendance(req: Request, res: Response): Promis
     return created;
   });
 
+  if (access.record.eventId) await recordCurrentEventDay(access.record.eventId, attendeeKey(participant));
   res.status(201).json({ success: true, data: participant });
 }
 
