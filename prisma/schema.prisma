@@ -422,6 +422,7 @@ model EventCertificateConfig {
   eventId     String   @id
   enabled     Boolean  @default(false)
   eligibility String  @default("any")
+  minimumDays Int?
   template    Bytes?   @db.MediumBlob
   nameField   Json?
   daysField   Json?

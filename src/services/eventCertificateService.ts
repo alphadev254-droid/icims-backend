@@ -168,10 +168,13 @@ export async function issueEventCertificates(event: CertificateEvent) {
   await withEventInventory(event.id, async db => {
     const config = await db.eventCertificateConfig.findUnique({
       where: { eventId: event.id },
-      select: { enabled: true, finalizedAt: true, eligibility: true, nameField: true, daysField: true },
+      select: { enabled: true, finalizedAt: true, eligibility: true, minimumDays: true, nameField: true, daysField: true },
     });
     if (!config?.enabled || config.finalizedAt || !layoutField.safeParse(config.nameField).success
-      || !layoutField.safeParse(config.daysField).success) return;
+      || !layoutField.nullable().safeParse(config.daysField).success) return;
+    const requiredDays = config.eligibility === 'all' ? days.length
+      : config.eligibility === 'minimum' ? config.minimumDays : 1;
+    if (!requiredDays || requiredDays < 1 || requiredDays > days.length) return;
 
     const [participants, tickets, checkIns] = await Promise.all([
       db.attendanceParticipant.findMany({
@@ -211,7 +214,7 @@ export async function issueEventCertificates(event: CertificateEvent) {
     }
     const certificates = [...roster].flatMap(([key, person]) => {
       const attended = days.length === 1 ? 1 : dayCounts.get(key) ?? 0;
-      if (!attended || (config.eligibility === 'all' && attended !== days.length)) return [];
+      if (attended < requiredDays) return [];
       return [{ eventId: event.id, attendeeKey: key, userId: person.userId, recipientName: person.name,
         email: person.email, daysAttended: attended, eventDays: days.length, downloadToken: randomBytes(32).toString('hex') }];
     });

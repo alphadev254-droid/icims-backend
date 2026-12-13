@@ -34,6 +34,7 @@ export async function getCertificateConfig(req: Request, res: Response) {
   res.set('Cache-Control', 'private, no-store').json({ success: true, data: {
     enabled: config?.enabled ?? false,
     eligibility: config?.eligibility ?? 'any',
+    minimumDays: config?.minimumDays ?? null,
     template: config?.template ? Buffer.from(config.template).toString('base64') : null,
     nameField: config?.nameField ?? null,
     daysField: config?.daysField ?? null,
@@ -47,7 +48,8 @@ export async function saveCertificateConfig(req: Request, res: Response) {
   await requireEventCertificates(event);
   if (event.recordType === 'scheduled_source' || event.status === 'cancelled') throw new TicketSaleError(422, 'Select a specific event that has not been cancelled.');
   const parsed = z.object({
-    enabled: z.boolean(), eligibility: z.enum(['any', 'all']),
+    enabled: z.boolean(), eligibility: z.enum(['any', 'all', 'minimum']),
+    minimumDays: z.number().int().min(1).max(366).nullable().optional(),
     nameField: layoutField.nullable(), daysField: layoutField.nullable(),
     removeTemplate: z.boolean().optional(),
   }).safeParse(typeof req.body.settings === 'string' ? parseSettings(req.body.settings) : req.body);
@@ -57,8 +59,12 @@ export async function saveCertificateConfig(req: Request, res: Response) {
     throw new TicketSaleError(422, 'Disable certificates before removing the template. To replace it, upload a new file instead.');
   }
   const days = certificateEventDays(event);
-  if (!days.length || (settings.enabled && (!settings.nameField || !settings.daysField))) {
-    throw new TicketSaleError(422, 'Position the required fields on the certificate.');
+  if (!days.length) throw new TicketSaleError(422, 'This event has no valid attendance days.');
+  if (settings.eligibility === 'minimum' && (!settings.minimumDays || settings.minimumDays > days.length)) {
+    throw new TicketSaleError(422, `Enter a minimum between 1 and ${days.length} event days.`);
+  }
+  if (settings.enabled && !settings.nameField) {
+    throw new TicketSaleError(422, 'Position the participant name on the certificate.');
   }
   let template: Buffer | null | undefined = settings.removeTemplate ? null : undefined;
   if (req.file) {
@@ -71,8 +77,9 @@ export async function saveCertificateConfig(req: Request, res: Response) {
     if (settings.enabled && !template && !current?.template) throw new TicketSaleError(422, 'Upload a certificate template to enable issuance.');
     const data = {
       enabled: settings.enabled, eligibility: settings.eligibility, template,
+      minimumDays: settings.eligibility === 'minimum' ? settings.minimumDays : null,
       nameField: settings.removeTemplate ? Prisma.DbNull : settings.nameField ?? undefined,
-      daysField: settings.removeTemplate ? Prisma.DbNull : settings.daysField ?? undefined,
+      daysField: settings.removeTemplate ? Prisma.DbNull : settings.daysField ?? Prisma.DbNull,
     };
     await db.eventCertificateConfig.upsert({ where: { eventId: event.id }, update: data, create: { eventId: event.id, ...data } });
   });
