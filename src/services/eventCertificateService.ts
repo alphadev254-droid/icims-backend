@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument, StandardFonts, degrees, rgb } from 'pdf-lib';
 import { z } from 'zod';
 import prisma from '../lib/prisma';
 import { hasEventEnded, withEventInventory } from '../lib/eventTicketCategories';
@@ -68,6 +68,9 @@ export async function setCurrentEventDay(eventId: string, key: string, present: 
 }
 
 export async function cleanCertificateTemplate(source: Buffer) {
+  if (source.subarray(0, 5).toString('ascii') === '%PDF-') {
+    return cleanCertificatePdf(source);
+  }
   const output = await PDFDocument.create();
   let background: Awaited<ReturnType<typeof output.embedPng>> | Awaited<ReturnType<typeof output.embedJpg>>;
   if (source.length >= 24 && source.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
@@ -80,7 +83,7 @@ export async function cleanCertificateTemplate(source: Buffer) {
   } else if (source.length >= 3 && source[0] === 0xff && source[1] === 0xd8 && source[2] === 0xff) {
     background = await output.embedJpg(source);
   } else {
-    throw new Error('Upload a PNG or JPG image.');
+    throw new Error('Upload a PDF, PNG, or JPG template.');
   }
   const dimensions = background.scale(1);
   if (!dimensions.width || !dimensions.height || dimensions.width > 12000 || dimensions.height > 12000 || dimensions.width * dimensions.height > 40_000_000) {
@@ -91,7 +94,39 @@ export async function cleanCertificateTemplate(source: Buffer) {
   const width = dimensions.width * scale;
   const height = dimensions.height * scale;
   output.addPage([width, height]).drawImage(background, { x: 0, y: 0, width, height });
-  return Buffer.from(await output.save());
+  const bytes = await output.save();
+  if (bytes.length > 0xffffff) throw new Error('The converted template exceeds the storage limit.');
+  return Buffer.from(bytes);
+}
+
+async function cleanCertificatePdf(source: Buffer) {
+  const document = await PDFDocument.load(source);
+  if (document.getPageCount() !== 1) throw new Error('A certificate template must have one page.');
+  const page = document.getPage(0);
+  const media = page.getMediaBox();
+  const crop = page.getCropBox();
+  const left = Math.max(media.x, crop.x);
+  const bottom = Math.max(media.y, crop.y);
+  const right = Math.min(media.x + media.width, crop.x + crop.width);
+  const top = Math.min(media.y + media.height, crop.y + crop.height);
+  const width = right - left;
+  const height = top - bottom;
+  if (!(width >= 1 && height >= 1 && width <= 2500 && height <= 2500)) {
+    throw new Error('Use a PDF with a standard page size.');
+  }
+  const rotation = ((page.getRotation().angle % 360) + 360) % 360;
+  if (rotation % 90 !== 0) throw new Error('Invalid PDF page rotation.');
+  const sideways = rotation === 90 || rotation === 270;
+  const output = await PDFDocument.create();
+  const background = await output.embedPage(page, { left, bottom, right, top });
+  output.addPage(sideways ? [height, width] : [width, height]).drawPage(background, {
+    x: rotation === 180 ? width : rotation === 270 ? height : 0,
+    y: rotation === 90 ? width : rotation === 180 ? height : 0,
+    rotate: degrees(-rotation),
+  });
+  const bytes = await output.save();
+  if (bytes.length > 0xffffff) throw new Error('The converted template exceeds the storage limit.');
+  return Buffer.from(bytes);
 }
 
 export async function renderCertificate(

@@ -1,4 +1,5 @@
 import type { Request, Response } from 'express';
+import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import prisma from '../lib/prisma';
 import { getAccessibleChurchIds } from '../lib/churchScope';
@@ -33,7 +34,7 @@ export async function getCertificateConfig(req: Request, res: Response) {
   res.set('Cache-Control', 'private, no-store').json({ success: true, data: {
     enabled: config?.enabled ?? false,
     eligibility: config?.eligibility ?? 'any',
-    template: config?.template?.toString('base64') ?? null,
+    template: config?.template ? Buffer.from(config.template).toString('base64') : null,
     nameField: config?.nameField ?? null,
     daysField: config?.daysField ?? null,
     finalizedAt: config?.finalizedAt ?? null,
@@ -48,17 +49,21 @@ export async function saveCertificateConfig(req: Request, res: Response) {
   const parsed = z.object({
     enabled: z.boolean(), eligibility: z.enum(['any', 'all']),
     nameField: layoutField.nullable(), daysField: layoutField.nullable(),
+    removeTemplate: z.boolean().optional(),
   }).safeParse(typeof req.body.settings === 'string' ? parseSettings(req.body.settings) : req.body);
   if (!parsed.success) throw new TicketSaleError(400, 'Invalid certificate settings.');
   const settings = parsed.data;
+  if (settings.removeTemplate && (req.file || settings.enabled)) {
+    throw new TicketSaleError(422, 'Disable certificates before removing the template. To replace it, upload a new file instead.');
+  }
   const days = certificateEventDays(event);
   if (!days.length || (settings.enabled && (!settings.nameField || !settings.daysField))) {
     throw new TicketSaleError(422, 'Position the required fields on the certificate.');
   }
-  let template: Buffer | undefined;
+  let template: Buffer | null | undefined = settings.removeTemplate ? null : undefined;
   if (req.file) {
     try { template = await cleanCertificateTemplate(req.file.buffer); }
-    catch { throw new TicketSaleError(422, 'Upload a valid PNG or JPG image under 4 MB.'); }
+    catch { throw new TicketSaleError(422, 'Choose a valid PNG, JPG, or unlocked single-page PDF. The upload limit is 4 MB.'); }
   }
   await withEventInventory(event.id, async db => {
     const current = await db.eventCertificateConfig.findUnique({ where: { eventId: event.id } });
@@ -66,8 +71,8 @@ export async function saveCertificateConfig(req: Request, res: Response) {
     if (settings.enabled && !template && !current?.template) throw new TicketSaleError(422, 'Upload a certificate template to enable issuance.');
     const data = {
       enabled: settings.enabled, eligibility: settings.eligibility, template,
-      ...(settings.nameField ? { nameField: settings.nameField } : {}),
-      ...(settings.daysField ? { daysField: settings.daysField } : {}),
+      nameField: settings.removeTemplate ? Prisma.DbNull : settings.nameField ?? undefined,
+      daysField: settings.removeTemplate ? Prisma.DbNull : settings.daysField ?? undefined,
     };
     await db.eventCertificateConfig.upsert({ where: { eventId: event.id }, update: data, create: { eventId: event.id, ...data } });
   });
