@@ -6,8 +6,8 @@ import { getAccessibleChurchIds } from '../lib/churchScope';
 import { hasFeature } from '../lib/packageChecker';
 import { TicketSaleError, withEventInventory } from '../lib/eventTicketCategories';
 import {
-  attendeeKey, certificateEventDays, certificateEventInclude, cleanCertificateTemplate, eventCertificateFeature,
-  eventDayForInstant, layoutField, renderCertificate,
+  attendeeKey, certificateEventDays, certificateEventInclude, certificateIssueTime, cleanCertificateTemplate, eventCertificateFeature,
+  CERTIFICATE_LINK_VALID_DAYS, eventDayForInstant, layoutField, renderCertificate,
 } from '../services/eventCertificateService';
 
 async function scopedEvent(req: Request) {
@@ -95,9 +95,13 @@ export async function listEventAttendanceDays(req: Request, res: Response) {
   await requireEventCertificates(event);
   const [checkIns, config] = await Promise.all([
     prisma.eventAttendanceDay.findMany({ where: { eventId: event.id }, select: { attendeeKey: true, day: true } }),
-    prisma.eventCertificateConfig.findUnique({ where: { eventId: event.id }, select: { finalizedAt: true } }),
+    prisma.eventCertificateConfig.findUnique({ where: { eventId: event.id }, select: { enabled: true, finalizedAt: true } }),
   ]);
-  res.json({ success: true, data: { days: certificateEventDays(event), today: eventDayForInstant(event), checkIns, finalizedAt: config?.finalizedAt } });
+  res.json({ success: true, data: {
+    days: certificateEventDays(event), today: eventDayForInstant(event), checkIns, finalizedAt: config?.finalizedAt,
+    certificateIssueAt: config?.enabled && !config.finalizedAt && event.publicationStatus === 'published'
+      && event.status !== 'cancelled' && event.recordType !== 'scheduled_source' ? certificateIssueTime(event) : null,
+  } });
 }
 
 export async function saveEventAttendanceDay(req: Request, res: Response) {
@@ -146,12 +150,16 @@ export async function getOwnCertificate(req: Request, res: Response) {
   res.json({ success: true, data: certificate });
 }
 
-async function sendCertificate(res: Response, where: PrismaCertificateWhere) {
+async function sendCertificate(res: Response, where: PrismaCertificateWhere, isEmailLink = false) {
   const certificate = await prisma.eventCertificate.findFirst({
     where, include: { event: { select: { certificateConfig: true } } },
   });
   const config = certificate?.event.certificateConfig;
   if (!certificate || !config?.template) throw new TicketSaleError(404, 'Certificate not found.');
+  if (isEmailLink) {
+    const validUntil = (certificate.emailedAt ?? certificate.issuedAt).getTime() + CERTIFICATE_LINK_VALID_DAYS * 86_400_000;
+    if (Date.now() >= validUntil) throw new TicketSaleError(410, 'This certificate link has expired.');
+  }
   const output = await renderCertificate(config.template, layoutField.parse(config.nameField),
     config.daysField ? layoutField.parse(config.daysField) : null,
     certificate.recipientName, certificate.daysAttended, certificate.eventDays);
@@ -173,6 +181,6 @@ export async function downloadStaffCertificate(req: Request, res: Response) {
 export async function downloadLinkedCertificate(req: Request, res: Response) {
   const token = String(req.params.token);
   if (!/^[0-9a-f]{64}$/.test(token)) throw new TicketSaleError(404, 'Certificate not found.');
-  res.set('Referrer-Policy', 'no-referrer');
-  await sendCertificate(res, { downloadToken: token });
+  res.set({ 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'private, no-store' });
+  await sendCertificate(res, { downloadToken: token }, true);
 }

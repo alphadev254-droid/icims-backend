@@ -2,14 +2,15 @@ import { randomBytes } from 'node:crypto';
 import { PDFDocument, StandardFonts, degrees, rgb } from 'pdf-lib';
 import { z } from 'zod';
 import prisma from '../lib/prisma';
-import { hasEventEnded, withEventInventory } from '../lib/eventTicketCategories';
-import { normalizeTimeZone, todayInTimeZone } from '../lib/timezone';
+import { withEventInventory } from '../lib/eventTicketCategories';
+import { normalizeTimeZone, todayInTimeZone, zonedDateTimeToUtc } from '../lib/timezone';
 import { hasFeature } from '../lib/packageChecker';
 import { queueEmail } from '../lib/emailQueue';
 import { eventCertificateTemplate } from '../lib/emailTemplates';
 import type { Prisma } from '@prisma/client';
 
 export const eventCertificateFeature = 'event_certificates';
+export const CERTIFICATE_LINK_VALID_DAYS = 30;
 export const layoutField = z.object({
   x: z.number().min(0).max(1),
   y: z.number().min(0).max(1),
@@ -27,6 +28,15 @@ type CertificateEvent = Prisma.EventGetPayload<{ include: typeof certificateEven
 function eventZone(event: CertificateEvent) {
   return normalizeTimeZone(event.church.timezone) ?? normalizeTimeZone(event.church.ministryAdmin?.timezone)
     ?? normalizeTimeZone(process.env.DEFAULT_TIMEZONE) ?? 'UTC';
+}
+
+function scheduledEventEnd(event: CertificateEvent) {
+  return event.recordType === 'scheduled_occurrence' ? event.endDate
+    : zonedDateTimeToUtc(event.endDate, event.endTime || '23:59:59', eventZone(event));
+}
+
+export function certificateIssueTime(event: CertificateEvent) {
+  return new Date(scheduledEventEnd(event).getTime() + 60 * 60 * 1000);
 }
 
 export function eventDayForInstant(event: CertificateEvent, instant = new Date()) {
@@ -56,7 +66,7 @@ export async function recordCurrentEventDay(eventId: string, key: string) {
 
 export async function setCurrentEventDay(eventId: string, key: string, present: boolean) {
   const event = await prisma.event.findUnique({ where: { id: eventId }, include: certificateEventInclude });
-  if (!event || event.status === 'cancelled' || hasEventEnded(event)) return;
+  if (!event || event.status === 'cancelled' || certificateIssueTime(event) <= new Date()) return;
   const day = eventDayForInstant(event);
   if (!certificateEventDays(event).includes(day)) return;
   await withEventInventory(eventId, async db => {
@@ -162,10 +172,14 @@ export async function renderCertificate(
   return Buffer.from(await pdf.save());
 }
 
-export async function issueEventCertificates(event: CertificateEvent) {
-  const days = certificateEventDays(event);
-  if (!days.length || event.status === 'cancelled' || !hasEventEnded(event, new Date())) return;
-  await withEventInventory(event.id, async db => {
+export async function issueEventCertificates(candidate: CertificateEvent) {
+  if (certificateIssueTime(candidate) > new Date()) return;
+  await withEventInventory(candidate.id, async db => {
+    const event = await db.event.findUnique({ where: { id: candidate.id }, include: certificateEventInclude });
+    if (!event || event.status === 'cancelled' || event.publicationStatus !== 'published'
+      || event.recordType === 'scheduled_source' || certificateIssueTime(event) > new Date()) return;
+    const days = certificateEventDays(event);
+    if (!days.length) return;
     const config = await db.eventCertificateConfig.findUnique({
       where: { eventId: event.id },
       select: { enabled: true, finalizedAt: true, eligibility: true, minimumDays: true, nameField: true, daysField: true },
@@ -224,8 +238,10 @@ export async function issueEventCertificates(event: CertificateEvent) {
 }
 
 export async function processEventCertificates() {
+  // Direct event dates are stored at UTC midnight, even for events in zones ahead of UTC.
+  const latestCandidateDate = new Date(Date.now() + 86_400_000);
   const configs = await prisma.eventCertificateConfig.findMany({
-    where: { enabled: true, finalizedAt: null, event: { endDate: { lte: new Date() }, status: { not: 'cancelled' }, publicationStatus: 'published', recordType: { not: 'scheduled_source' } } },
+    where: { enabled: true, finalizedAt: null, event: { endDate: { lte: latestCandidateDate }, status: { not: 'cancelled' }, publicationStatus: 'published', recordType: { not: 'scheduled_source' } } },
     orderBy: { event: { endDate: 'desc' } },
     include: { event: { include: certificateEventInclude } },
   });
@@ -245,7 +261,13 @@ export async function processEventCertificates() {
     try {
       const link = new URL(`/certificate/${item.downloadToken}`, frontend).href;
       await queueEmail(item.email!, 'Your event participation certificate',
-        eventCertificateTemplate({ recipientName: item.recipientName, eventTitle: item.event.title, churchName: item.event.church.name, downloadUrl: link }),
+        eventCertificateTemplate({
+          recipientName: item.recipientName,
+          eventTitle: item.event.title,
+          churchName: item.event.church.name,
+          downloadUrl: link,
+          validDays: CERTIFICATE_LINK_VALID_DAYS,
+        }),
         undefined, 'event_certificate', `event-certificate-${item.id}`, item.id);
     } catch (error) { console.error('[Event certificates] Could not queue certificate email', item.id, error); }
   }
