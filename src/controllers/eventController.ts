@@ -9,7 +9,7 @@ import { generateTicketPDF } from '../lib/ticketPDF';
 import { getCurrency, getPaymentGatewayByChurch } from '../utils/gatewayRouter';
 import { createEventTicketWithUniqueNumber } from '../lib/eventTickets';
 import { categoryWrite, checkTicketStock, issueTickets, publicCategorySelection, resolveTicketCategory, TicketSaleError, ticketCategoriesInput, withCategoryAvailability, withEventInventory } from '../lib/eventTicketCategories';
-import { attendeeKey, setCurrentEventDay } from '../services/eventCertificateService';
+import { attendeeKey, withManualAttendance } from '../services/eventCertificateService';
 import { listTicketAffiliations, snapshotTicketAffiliation, ticketAffiliationSchema } from '../lib/eventTicketAffiliation';
 import { groupByDateRanges } from '../lib/dateGrouping';
 import { queueChurchPush } from '../lib/notificationQueue';
@@ -1391,10 +1391,14 @@ export async function getEventTickets(req: Request, res: Response): Promise<void
 
 export async function markAttendance(req: Request, res: Response): Promise<void> {
   const ticketId = String(req.params.ticketId);
-  const { attended } = req.body;
+  const { attended, day } = req.body;
 
   if (typeof attended !== 'boolean') {
     res.status(400).json({ success: false, message: 'attended must be a boolean' });
+    return;
+  }
+  if (day !== undefined && (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day))) {
+    res.status(400).json({ success: false, message: 'Choose a valid event day.' });
     return;
   }
 
@@ -1408,11 +1412,6 @@ export async function markAttendance(req: Request, res: Response): Promise<void>
     res.status(404).json({ success: false, message: 'Ticket not found' });
     return;
   }
-  const certificateConfig = await prisma.eventCertificateConfig.findUnique({ where: { eventId: ticket.eventId }, select: { finalizedAt: true } });
-  if (certificateConfig?.finalizedAt) {
-    res.status(409).json({ success: false, message: 'Attendance is locked because event certificates have been issued.' });
-    return;
-  }
   if (!['confirmed', 'used'].includes(ticket.status) || ticket._count.attendanceParticipants) {
     res.status(409).json({
       success: false,
@@ -1420,7 +1419,7 @@ export async function markAttendance(req: Request, res: Response): Promise<void>
     });
     return;
   }
-  const updated = await withEventInventory(ticket.eventId, async tx => {
+  const updated = await withManualAttendance(ticket.eventId, day, async (tx, markDay) => {
     const change = await tx.eventTicket.updateMany({
       where: { ...scope, status: { in: ['confirmed', 'used'] }, attendanceParticipants: { none: {} }, attended: !attended },
       data: { attended, attendedAt: attended ? new Date() : null },
@@ -1434,13 +1433,18 @@ export async function markAttendance(req: Request, res: Response): Promise<void>
         });
       }
     }
-    return tx.eventTicket.findUnique({ where: { id: ticketId } });
+    const updatedTicket = await tx.eventTicket.findFirst({
+      where: { ...scope, status: { in: ['confirmed', 'used'] }, attendanceParticipants: { none: {} } },
+    });
+    if (updatedTicket?.attended === attended) {
+      await markDay(attendeeKey({ ...updatedTicket, eventTicketId: ticketId }), attended);
+    }
+    return updatedTicket;
   });
   if (!updated || updated.attended !== attended) {
     res.status(409).json({ success: false, message: 'The ticket changed during check-in. Reload the roster and try again.' });
     return;
   }
-  await setCurrentEventDay(ticket.eventId, attendeeKey({ id: ticket.id, userId: updated.userId, eventTicketId: ticket.id }), attended);
   res.json({ success: true, data: updated });
 }
 

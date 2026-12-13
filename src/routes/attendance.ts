@@ -46,8 +46,8 @@ router.post('/:id/visitors',               authorizePermission('attendance:updat
 router.delete('/:id/visitors/:visitorId',  authorizePermission('attendance:update'), deleteAttendanceVisitor);
 router.get('/:id/participants',            authorizePermission('attendance:read'),   getAttendanceParticipants);
 router.get('/:id/member-search',           authorizePermission('attendance:update'), searchAttendanceMembers);
-router.post('/:id/manual-members',         authorizePermission('attendance:update'), addManualAttendanceMembers);
-router.post('/:id/manual-visitor',         authorizePermission('attendance:update'), addManualAttendanceVisitor);
+router.post('/:id/manual-members',         authorizePermission('attendance:update'), asyncRoute(addManualAttendanceMembers));
+router.post('/:id/manual-visitor',         authorizePermission('attendance:update'), asyncRoute(addManualAttendanceVisitor));
 router.put('/:id/qr',                      authorizePermission('attendance:update'), updateAttendanceQrSettings);
 router.post('/:id/qr/activate',            authorizePermission('attendance:update'), activateAttendanceQr);
 router.post('/:id/qr/close',               authorizePermission('attendance:update'), closeAttendanceQr);

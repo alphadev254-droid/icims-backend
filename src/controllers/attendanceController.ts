@@ -7,7 +7,7 @@ import { getAccessibleChurchIds } from '../lib/churchScope';
 import { searchActiveMembers } from '../lib/memberSearch';
 import { dateRangeInTimeZone, resolveTimeZone } from '../lib/timezone';
 import { withEventInventory } from '../lib/eventTicketCategories';
-import { attendeeKey, recordCurrentEventDay } from '../services/eventCertificateService';
+import { attendeeKey, recordCurrentEventDay, withManualAttendance, withQrAttendance } from '../services/eventCertificateService';
 
 const visitorSchema = z.object({
   name: z.string().min(1, 'Visitor name required'),
@@ -78,9 +78,13 @@ const guestCheckInSchema = z.object({
   isNewConvert: z.boolean().optional().default(false),
 });
 
+const attendanceDaySchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional();
+
 const manualMembersSchema = z.object({
   userIds: z.array(z.string().min(1)).min(1, 'Select at least one member'),
+  day: attendanceDaySchema,
 });
+const manualVisitorSchema = guestCheckInSchema.extend({ day: attendanceDaySchema });
 
 const ticketScanSchema = z.object({
   ticket: z.string().trim().min(1, 'Ticket number or QR value is required'),
@@ -1516,15 +1520,13 @@ export async function addManualAttendanceMembers(req: Request, res: Response): P
     return;
   }
 
-  const participantDelegate = (prisma as any).attendanceParticipant;
-  const existing = await participantDelegate.findMany({
-    where: { attendanceId, userId: { in: members.map(member => member.id) } },
-    select: { userId: true },
-  });
-  const existingIds = new Set(existing.map((participant: any) => participant.userId));
-  const membersToAdd = members.filter(member => !existingIds.has(member.id));
-
-  const created = await prisma.$transaction(async (tx) => {
+  const { created, marked } = await withManualAttendance(access.record.eventId, parsed.data.day, async (tx, markPresent) => {
+    const existing = await tx.attendanceParticipant.findMany({
+      where: { attendanceId, userId: { in: members.map(member => member.id) } },
+      select: { id: true, userId: true, eventTicketId: true, status: true },
+    });
+    const existingIds = new Set(existing.map(participant => participant.userId));
+    const membersToAdd = members.filter(member => !existingIds.has(member.id));
     const rows = [];
     let incrementData: any = {};
 
@@ -1547,21 +1549,25 @@ export async function addManualAttendanceMembers(req: Request, res: Response): P
     if (rows.length) {
       await (tx.attendance as any).update({ where: { id: attendanceId }, data: incrementData });
     }
-
-    return rows;
+    const dailyAttendees = access.record.eventId
+      ? [...rows, ...existing.filter(participant => participant.status === 'present')]
+      : rows;
+    for (const row of dailyAttendees) await markPresent(attendeeKey(row));
+    return { created: rows, marked: dailyAttendees.length };
   });
 
   res.status(201).json({
     success: true,
     data: created,
     created: created.length,
-    skipped: userIds.length - created.length,
+    marked,
+    skipped: userIds.length - marked,
   });
 }
 
 export async function addManualAttendanceVisitor(req: Request, res: Response): Promise<void> {
   const attendanceId = String(req.params.id);
-  const parsed = guestCheckInSchema.safeParse(req.body);
+  const parsed = manualVisitorSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ success: false, message: parsed.error.errors[0].message });
     return;
@@ -1574,37 +1580,27 @@ export async function addManualAttendanceVisitor(req: Request, res: Response): P
   }
 
   const data = parsed.data;
-  const participantDelegate = (prisma as any).attendanceParticipant;
   const duplicateWhere: any[] = [];
   if (data.guestPhone?.trim()) duplicateWhere.push({ guestPhone: data.guestPhone.trim() });
   if (data.guestEmail?.trim()) duplicateWhere.push({ guestEmail: data.guestEmail.trim() });
-  const existing = duplicateWhere.length
-    ? await participantDelegate.findFirst({ where: { attendanceId, OR: duplicateWhere } })
-    : null;
-
-  if (existing) {
-    res.json({ success: true, data: existing, alreadyCheckedIn: true });
-    return;
-  }
-
+  // Resolve the member before obtaining the event transaction lock.
   const matchedMember = await findLinkedMemberByContact(access.record, data.guestEmail, data.guestPhone);
-  if (matchedMember) {
-    const existingMember = await participantDelegate.findUnique({
-      where: { attendanceId_userId: { attendanceId, userId: matchedMember.id } },
-    });
-    if (existingMember) {
-      res.json({ success: true, data: existingMember, alreadyCheckedIn: true, matchedMember: true });
-      return;
+  const result = await withManualAttendance(access.record.eventId, data.day, async (tx, markPresent) => {
+    const existing = duplicateWhere.length
+      ? await tx.attendanceParticipant.findFirst({ where: { attendanceId, OR: duplicateWhere } })
+      : null;
+    if (existing) {
+      await markPresent(attendeeKey(existing));
+      return { data: existing, alreadyCheckedIn: true };
     }
-
-    const participant = await prisma.$transaction((tx) =>
-      createMatchedMemberParticipant(tx, attendanceId, matchedMember, 'manual_visitor_matched_member')
-    );
-    res.status(201).json({ success: true, data: participant, matchedMember: true });
-    return;
-  }
-
-  const participant = await prisma.$transaction(async (tx) => {
+    if (matchedMember) {
+      const existingMember = await tx.attendanceParticipant.findUnique({
+        where: { attendanceId_userId: { attendanceId, userId: matchedMember.id } },
+      });
+      const participant = existingMember ?? await createMatchedMemberParticipant(tx, attendanceId, matchedMember, 'manual_visitor_matched_member');
+      await markPresent(attendeeKey(participant));
+      return { data: participant, alreadyCheckedIn: Boolean(existingMember), matchedMember: true };
+    }
     const created = await (tx as any).attendanceParticipant.create({
       data: {
         attendanceId,
@@ -1630,10 +1626,11 @@ export async function addManualAttendanceVisitor(req: Request, res: Response): P
         ...(data.isNewConvert ? { newConverts: { increment: 1 } } : {}),
       },
     });
-    return created;
+    await markPresent(attendeeKey(created));
+    return { data: created, alreadyCheckedIn: false };
   });
 
-  res.status(201).json({ success: true, data: participant });
+  res.status(result.alreadyCheckedIn ? 200 : 201).json({ success: true, ...result });
 }
 
 export async function updateAttendanceQrSettings(req: Request, res: Response): Promise<void> {
@@ -1980,12 +1977,12 @@ export async function scanMemberAttendanceQr(req: Request, res: Response): Promi
   });
 
   if (existing) {
-    if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(existing));
-    res.json({ success: true, data: existing, alreadyCheckedIn: true });
+    const eventDay = await withQrAttendance(attendance.eventId, (_tx, recordDay) => recordDay(attendeeKey(existing)));
+    res.json({ success: true, data: existing, alreadyCheckedIn: true, eventDay });
     return;
   }
 
-  const participant = await prisma.$transaction(async (tx) => {
+  const result = await withQrAttendance(attendance.eventId, async (tx, recordDay) => {
     const created = await (tx as any).attendanceParticipant.create({
       data: {
         attendanceId,
@@ -1999,11 +1996,10 @@ export async function scanMemberAttendanceQr(req: Request, res: Response): Promi
       where: { id: attendanceId },
       data: attendanceIncrementData(member.gender, ageBucketForMember(member)),
     });
-    return created;
+    return { data: created, eventDay: await recordDay(attendeeKey(created)) };
   });
 
-  if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(participant));
-  res.status(201).json({ success: true, data: participant });
+  res.status(201).json({ success: true, ...result });
 }
 
 export async function scanEventTicketAttendance(req: Request, res: Response): Promise<void> {
@@ -2091,8 +2087,8 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
       });
       return;
     }
-    if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(existingByTicket));
-    res.json({ success: true, data: existingByTicket, alreadyCheckedIn: true });
+    const eventDay = await withQrAttendance(ticket.eventId, (_tx, recordDay) => recordDay(attendeeKey(existingByTicket)));
+    res.json({ success: true, data: existingByTicket, alreadyCheckedIn: true, eventDay });
     return;
   }
 
@@ -2115,7 +2111,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
       },
     });
     if (existingMember) {
-      const checkedInTicket = await withEventInventory(ticket.eventId, async tx => {
+      const result = await withQrAttendance(ticket.eventId, async (tx, recordDay) => {
         const checkedIn = await tx.eventTicket.update({
           where: { id: ticket.id },
           data: { attended: true, attendedAt: ticket.attendedAt || new Date() },
@@ -2125,18 +2121,17 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
           where: { id: existingMember.id, eventTicketId: null },
           data: { eventTicketId: ticket.id },
         });
-        return checkedIn;
+        return { data: { ...existingMember, eventTicket: checkedIn }, eventDay: await recordDay(attendeeKey(existingMember)) };
       });
-      await recordCurrentEventDay(attendance.eventId, attendeeKey(existingMember));
       res.json({
         success: true,
-        data: { ...existingMember, eventTicket: checkedInTicket },
+        ...result,
         alreadyCheckedIn: true,
       });
       return;
     }
 
-    const participant = await withEventInventory(ticket.eventId, async tx => {
+    const result = await withQrAttendance(ticket.eventId, async (tx, recordDay) => {
       const checkIn = await tx.eventTicket.updateMany({
         where: { id: ticket.id, attended: false },
         data: { attended: true, attendedAt: new Date() },
@@ -2159,15 +2154,14 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
         where: { id: attendanceId },
         data: attendanceIncrementData(matchedMember.gender, ageBucketForMember(matchedMember), false, checkIn.count > 0),
       });
-      return created;
+      return { data: created, eventDay: await recordDay(attendeeKey(created)) };
     });
 
-    if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(participant));
-    res.status(201).json({ success: true, data: participant });
+    res.status(201).json({ success: true, ...result });
     return;
   }
 
-  const participant = await withEventInventory(ticket.eventId, async tx => {
+  const result = await withQrAttendance(ticket.eventId, async (tx, recordDay) => {
     const checkIn = await tx.eventTicket.updateMany({
       where: { id: ticket.id, attended: false },
       data: { attended: true, attendedAt: new Date() },
@@ -2191,11 +2185,10 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
       where: { id: attendanceId },
       data: attendanceIncrementData(null, null, true, checkIn.count > 0),
     });
-    return created;
+    return { data: created, eventDay: await recordDay(attendeeKey(created)) };
   });
 
-  if (attendance.eventId) await recordCurrentEventDay(attendance.eventId, attendeeKey(participant));
-  res.status(201).json({ success: true, data: participant });
+  res.status(201).json({ success: true, ...result });
 }
 
 export async function scanVisitorAttendance(req: Request, res: Response): Promise<void> {

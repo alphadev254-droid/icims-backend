@@ -436,6 +436,7 @@ model EventAttendanceDay {
   eventId     String
   attendeeKey String
   day         String @db.Char(10)
+  present     Boolean @default(true)
   event       Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
 
   @@id([eventId, attendeeKey, day])

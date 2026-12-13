@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { PDFDocument, StandardFonts, degrees, rgb } from 'pdf-lib';
 import { z } from 'zod';
 import prisma from '../lib/prisma';
-import { withEventInventory } from '../lib/eventTicketCategories';
+import { TicketSaleError, withEventInventory } from '../lib/eventTicketCategories';
 import { normalizeTimeZone, todayInTimeZone, zonedDateTimeToUtc } from '../lib/timezone';
 import { hasFeature } from '../lib/packageChecker';
 import { queueEmail } from '../lib/emailQueue';
@@ -60,20 +60,76 @@ export function attendeeKey(attendee: { id: string; userId?: string | null; even
   return attendee.userId ? `user:${attendee.userId}` : attendee.eventTicketId ? `ticket:${attendee.eventTicketId}` : `participant:${attendee.id}`;
 }
 
-export async function recordCurrentEventDay(eventId: string, key: string) {
-  await setCurrentEventDay(eventId, key, true);
+export function saveAttendanceDay(db: Prisma.TransactionClient, eventId: string, key: string, day: string, present: boolean) {
+  const row = { eventId, attendeeKey: key, day };
+  return db.eventAttendanceDay.upsert({
+    where: { eventId_attendeeKey_day: row },
+    create: { ...row, present },
+    update: { present },
+  });
 }
 
-export async function setCurrentEventDay(eventId: string, key: string, present: boolean) {
+export async function withManualAttendance<T>(
+  eventId: string | null | undefined,
+  selectedDay: string | undefined,
+  action: (db: Prisma.TransactionClient, markDay: (key: string, present?: boolean) => Promise<void>) => Promise<T>,
+) {
+  if (!eventId) return prisma.$transaction(db => action(db, async () => {}));
+  return withEventInventory(eventId, async db => {
+    const event = await db.event.findUnique({ where: { id: eventId }, include: certificateEventInclude });
+    const config = await db.eventCertificateConfig.findUnique({ where: { eventId }, select: { finalizedAt: true } });
+    if (config?.finalizedAt) throw new TicketSaleError(409, 'Attendance is locked because event certificates have been issued.');
+    if (!event || event.status === 'cancelled' || event.recordType === 'scheduled_source') {
+      throw new TicketSaleError(422, 'Select a valid event to record attendance.');
+    }
+    const today = eventDayForInstant(event);
+    const days = certificateEventDays(event);
+    const day = selectedDay ?? days.filter(value => value <= today).at(-1);
+    if (!day || day > today || !days.includes(day)) {
+      throw new TicketSaleError(422, 'Choose an event day that has already started.');
+    }
+    return action(db, async (key, present = true) => { await saveAttendanceDay(db, eventId, key, day, present); });
+  });
+}
+
+export async function recordCurrentEventDay(eventId: string, key: string) {
   const event = await prisma.event.findUnique({ where: { id: eventId }, include: certificateEventInclude });
   if (!event || event.status === 'cancelled' || certificateIssueTime(event) <= new Date()) return;
   const day = eventDayForInstant(event);
   if (!certificateEventDays(event).includes(day)) return;
-  await withEventInventory(eventId, async db => {
+  return withEventInventory(eventId, async db => {
     const config = await db.eventCertificateConfig.findUnique({ where: { eventId }, select: { finalizedAt: true } });
     if (config?.finalizedAt) return;
-    if (present) await db.eventAttendanceDay.createMany({ data: [{ eventId, attendeeKey: key, day }], skipDuplicates: true });
-    else await db.eventAttendanceDay.deleteMany({ where: { eventId, attendeeKey: key, day } });
+    return saveQrAttendanceDay(db, eventId, key, day);
+  });
+}
+
+async function saveQrAttendanceDay(db: Prisma.TransactionClient, eventId: string, attendeeKey: string, day: string) {
+  const row = { eventId, attendeeKey, day };
+  // A repeat scan must preserve an explicit staff correction for this day.
+  const result = await db.eventAttendanceDay.createMany({ data: [row], skipDuplicates: true });
+  if (result.count) return { day, status: 'recorded' as const };
+  const existing = await db.eventAttendanceDay.findUnique({ where: { eventId_attendeeKey_day: row } });
+  return { day, status: existing?.present ? 'already_present' as const : 'marked_absent' as const };
+}
+
+export async function withQrAttendance<T>(
+  eventId: string | null | undefined,
+  action: (db: Prisma.TransactionClient, recordDay: (key: string) => Promise<Awaited<ReturnType<typeof saveQrAttendanceDay>> | undefined>) => Promise<T>,
+) {
+  if (!eventId) return prisma.$transaction(db => action(db, async () => undefined));
+  return withEventInventory(eventId, async db => {
+    const event = await db.event.findUnique({ where: { id: eventId }, include: certificateEventInclude });
+    const config = await db.eventCertificateConfig.findUnique({ where: { eventId }, select: { finalizedAt: true } });
+    if (!event || event.status === 'cancelled' || config?.finalizedAt) {
+      throw new TicketSaleError(409, 'This event is no longer accepting QR check-ins.');
+    }
+    const now = new Date();
+    const day = eventDayForInstant(event, now);
+    if (!certificateEventDays(event).includes(day) || now >= scheduledEventEnd(event)) {
+      throw new TicketSaleError(422, 'QR check-in is only available during the event. Use manual attendance to correct an earlier day.');
+    }
+    return action(db, key => saveQrAttendanceDay(db, eventId, key, day));
   });
 }
 
@@ -216,10 +272,14 @@ export async function issueEventCertificates(candidate: CertificateEvent) {
       });
     }
     const dayCounts = new Map<string, number>();
-    for (const item of checkIns) dayCounts.set(item.attendeeKey, (dayCounts.get(item.attendeeKey) ?? 0) + 1);
+    const recordedAttendees = new Set<string>();
+    for (const item of checkIns) {
+      recordedAttendees.add(item.attendeeKey);
+      if (item.present) dayCounts.set(item.attendeeKey, (dayCounts.get(item.attendeeKey) ?? 0) + 1);
+    }
     const inferredAttendance = [...roster].flatMap(([key, person]) => {
-      if (dayCounts.has(key)) return [];
-      const day = eventDayForInstant(event, person.checkedInAt);
+      if (recordedAttendees.has(key)) return [];
+      const day = days.length === 1 ? days[0] : eventDayForInstant(event, person.checkedInAt);
       return days.includes(day) ? [{ eventId: event.id, attendeeKey: key, day }] : [];
     });
     if (inferredAttendance.length) {
@@ -227,7 +287,7 @@ export async function issueEventCertificates(candidate: CertificateEvent) {
       for (const item of inferredAttendance) dayCounts.set(item.attendeeKey, 1);
     }
     const certificates = [...roster].flatMap(([key, person]) => {
-      const attended = days.length === 1 ? 1 : dayCounts.get(key) ?? 0;
+      const attended = dayCounts.get(key) ?? 0;
       if (attended < requiredDays) return [];
       return [{ eventId: event.id, attendeeKey: key, userId: person.userId, recipientName: person.name,
         email: person.email, daysAttended: attended, eventDays: days.length, downloadToken: randomBytes(32).toString('hex') }];

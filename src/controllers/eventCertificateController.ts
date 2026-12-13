@@ -7,7 +7,7 @@ import { hasFeature } from '../lib/packageChecker';
 import { TicketSaleError, withEventInventory } from '../lib/eventTicketCategories';
 import {
   attendeeKey, certificateEventDays, certificateEventInclude, certificateIssueTime, cleanCertificateTemplate, eventCertificateFeature,
-  CERTIFICATE_LINK_VALID_DAYS, eventDayForInstant, layoutField, renderCertificate,
+  CERTIFICATE_LINK_VALID_DAYS, eventDayForInstant, layoutField, renderCertificate, saveAttendanceDay,
 } from '../services/eventCertificateService';
 
 async function scopedEvent(req: Request) {
@@ -94,7 +94,7 @@ export async function listEventAttendanceDays(req: Request, res: Response) {
   const event = await scopedEvent(req);
   await requireEventCertificates(event);
   const [checkIns, config] = await Promise.all([
-    prisma.eventAttendanceDay.findMany({ where: { eventId: event.id }, select: { attendeeKey: true, day: true } }),
+    prisma.eventAttendanceDay.findMany({ where: { eventId: event.id, present: true }, select: { attendeeKey: true, day: true } }),
     prisma.eventCertificateConfig.findUnique({ where: { eventId: event.id }, select: { enabled: true, finalizedAt: true } }),
   ]);
   res.json({ success: true, data: {
@@ -127,9 +127,7 @@ export async function saveEventAttendanceDay(req: Request, res: Response) {
     }) : null;
     if (!participant && !ticket) throw new TicketSaleError(404, 'Checked-in attendee not found.');
     const key = attendeeKey(participant ?? { id: ticket!.id, eventTicketId: ticket!.id, userId: ticket!.userId || ticket!.attendanceParticipants[0]?.userId });
-    const data = { eventId: event.id, attendeeKey: key, day };
-    if (present) await db.eventAttendanceDay.createMany({ data: [data], skipDuplicates: true });
-    else await db.eventAttendanceDay.deleteMany({ where: data });
+    await saveAttendanceDay(db, event.id, key, day, present);
   });
   res.json({ success: true });
 }
