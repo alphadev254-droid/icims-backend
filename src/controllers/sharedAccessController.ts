@@ -826,13 +826,16 @@ export async function getScannerAttendanceByLink(req: Request, res: Response): P
   if (context.error) { res.status(context.error.status).json({ success: false, message: context.error.message }); return; }
   const attendance = await prisma.attendance.findFirst({
     where: { id: context.attendance.id },
-    select: { id: true, eventId: true, serviceType: true, church: { select: { id: true, name: true } }, event: { select: { id: true, title: true, requiresTicket: true } }, _count: { select: { participants: true } } },
+    select: { id: true, eventId: true, serviceType: true, church: { select: { id: true, name: true } }, _count: { select: { participants: true } } },
   });
   if (!attendance) {
     res.status(404).json({ success: false, message: 'Attendance record not found' });
     return;
   }
-  res.json({ success: true, data: attendance });
+  const event = attendance.eventId
+    ? await prisma.event.findUnique({ where: { id: attendance.eventId }, select: { id: true, title: true, requiresTicket: true } })
+    : null;
+  res.json({ success: true, data: { ...attendance, event } });
 }
 
 export async function searchMembersByScannerLink(req: Request, res: Response): Promise<void> {
