@@ -1,7 +1,8 @@
 import { Request, Response } from 'express';
 import { z } from 'zod';
 import prisma from '../lib/prisma';
-import { withCategoryAvailability } from '../lib/eventTicketCategories';
+import { hasEventEnded, withCategoryAvailability } from '../lib/eventTicketCategories';
+import type { Prisma } from '@prisma/client';
 import { hasFeature } from '../lib/packageChecker';
 import { queueEmail } from '../lib/emailQueue';
 import { visitRequestTemplate } from '../lib/emailTemplates';
@@ -469,6 +470,7 @@ export async function getPublicProfile(req: Request, res: Response): Promise<voi
         profile,
         ministryName: user.ministryName ?? `${user.firstName} ${user.lastName}`,
         events: [],
+        publicEvent: null,
         campaigns: [],
         churches: [],
         sermons,
@@ -478,40 +480,52 @@ export async function getPublicProfile(req: Request, res: Response): Promise<voi
     return;
   }
 
-  // Public events — upcoming, allowPublicTicketing
-  const events = await prisma.event.findMany({
-    where: {
-      AND: [
-        {
-          OR: [
-            { churchId: { in: churchIds } },
-            { linkedChurches: { some: { churchId: { in: churchIds } } } },
-          ],
-        },
-        {
-          OR: [
-            { allowPublicTicketing: true },
-            { requiresTicket: false },
-          ],
-        },
-      ],
-      status: 'upcoming',
-      publicationStatus: 'published',
-      recordType: { not: 'scheduled_source' },
-      date: { gte: new Date() },
-    },
-    select: {
-      id: true, title: true, description: true, date: true, endDate: true,
-      time: true, location: true, imageUrl: true, isFree: true,
-      ticketPrice: true, currency: true, requiresTicket: true, scopeType: true,
-      allowPublicTicketing: true,
-      ticketCategories: { select: { id: true, name: true, description: true, priceMinor: true, capacity: true, archivedAt: true }, orderBy: { name: 'asc' } },
-      church: { select: { id: true, name: true } },
-      linkedChurches: { select: { churchId: true, church: { select: { id: true, name: true } } } },
-    },
-    orderBy: { date: 'asc' },
-    take: 100,
-  });
+  const publicEventWhere = {
+    AND: [
+      {
+        OR: [
+          { churchId: { in: churchIds } },
+          { linkedChurches: { some: { churchId: { in: churchIds } } } },
+        ],
+      },
+      {
+        OR: [
+          { allowPublicTicketing: true },
+          { requiresTicket: false },
+        ],
+      },
+    ],
+    publicationStatus: 'published',
+    recordType: { not: 'scheduled_source' },
+  } satisfies Prisma.EventWhereInput;
+  const publicEventSelect = {
+    id: true, title: true, description: true, date: true, endDate: true,
+    time: true, location: true, imageUrl: true, isFree: true,
+    ticketPrice: true, currency: true, requiresTicket: true, scopeType: true,
+    allowPublicTicketing: true,
+    status: true, endTime: true, recordType: true, ticketSalesCutoff: true,
+    ticketCategories: { select: { id: true, name: true, description: true, priceMinor: true, capacity: true, archivedAt: true }, orderBy: { name: 'asc' } },
+    church: { select: { id: true, name: true, timezone: true, ministryAdmin: { select: { timezone: true } } } },
+    linkedChurches: { select: { churchId: true, church: { select: { id: true, name: true } } } },
+  } as const satisfies Prisma.EventSelect;
+  const now = new Date();
+  // Date-only events use UTC midnight for their local calendar date.
+  const earliestEndDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1));
+  const requestedEventId = typeof req.query.eventId === 'string' && req.query.eventId.length <= 191
+    ? req.query.eventId : undefined;
+  const [eventCandidates, requestedEvent] = await Promise.all([
+    prisma.event.findMany({
+      where: { ...publicEventWhere, status: { in: ['upcoming', 'ongoing'] }, endDate: { gte: earliestEndDate } },
+      select: publicEventSelect,
+      orderBy: { date: 'asc' },
+      take: 200,
+    }),
+    requestedEventId ? prisma.event.findFirst({
+      where: { ...publicEventWhere, id: requestedEventId },
+      select: publicEventSelect,
+    }) : Promise.resolve(null),
+  ]);
+  const events = eventCandidates.filter(event => !hasEventEnded(event, now)).slice(0, 100);
 
   // Public campaigns — active, allowPublicDonations
   const campaigns = await prisma.givingCampaign.findMany({
@@ -532,14 +546,21 @@ export async function getPublicProfile(req: Request, res: Response): Promise<voi
     orderBy: { createdAt: 'desc' },
     take: 100,
   });
-  const publicEvents = (await withCategoryAvailability(events)).map(event => {
+  const eventDetails = await withCategoryAvailability(requestedEvent && !events.some(event => event.id === requestedEvent.id)
+    ? [...events, requestedEvent] : events);
+  const publicEventDetails = eventDetails.map(event => {
     const availableChurches = event.linkedChurches.length > 0
       ? event.linkedChurches
           .filter(link => churchIds.includes(link.churchId))
           .map(link => ({ id: link.churchId, name: link.church.name }))
       : [{ id: event.church.id, name: event.church.name }];
-    return { ...event, availableChurches };
+    const ended = hasEventEnded(event, now);
+    const bookingOpen = event.requiresTicket && event.allowPublicTicketing && event.status !== 'cancelled'
+      && !ended && (!event.ticketSalesCutoff || event.ticketSalesCutoff > now);
+    return { ...event, church: { id: event.church.id, name: event.church.name }, availableChurches, ended, bookingOpen };
   });
+  const publicEvents = publicEventDetails.filter(event => events.some(listed => listed.id === event.id));
+  const publicEvent = requestedEvent ? publicEventDetails.find(event => event.id === requestedEvent.id) ?? null : null;
   const publicCampaigns = campaigns.map(campaign => ({
     ...campaign,
     availableChurches: campaign.linkedChurches.length > 0
@@ -554,6 +575,7 @@ export async function getPublicProfile(req: Request, res: Response): Promise<voi
       ministryName: user.ministryName ?? `${user.firstName} ${user.lastName}`,
       churches,
       events: publicEvents,
+      publicEvent,
       campaigns: publicCampaigns,
       sermons,
       ministries,
