@@ -7,7 +7,7 @@ import { hasFeature } from '../lib/packageChecker';
 import { TicketSaleError, withEventInventory } from '../lib/eventTicketCategories';
 import {
   attendeeKey, certificateEventDays, certificateEventInclude, certificateIssueTime, cleanCertificateTemplate, eventCertificateFeature,
-  CERTIFICATE_LINK_VALID_DAYS, eventDayForInstant, layoutField, renderCertificate, saveAttendanceDay,
+  CERTIFICATE_LINK_VALID_DAYS, eligibleCertificateRecipients, eventDayForInstant, layoutField, renderCertificate, saveAttendanceDay, scheduledEventEnd,
 } from '../services/eventCertificateService';
 
 async function scopedEvent(req: Request) {
@@ -135,10 +135,21 @@ export async function saveEventAttendanceDay(req: Request, res: Response) {
 export async function listIssuedCertificates(req: Request, res: Response) {
   const event = await scopedEvent(req);
   await requireEventCertificates(event);
-  const data = await prisma.eventCertificate.findMany({
-    where: { eventId: event.id }, select: { id: true, attendeeKey: true },
+  const data = await withEventInventory(event.id, async db => {
+    const current = await db.event.findUnique({ where: { id: event.id }, include: certificateEventInclude });
+    if (!current || !staffDownloadAvailable(current)) return [];
+    const config = await db.eventCertificateConfig.findUnique({ where: { eventId: event.id }, select: { enabled: true, finalizedAt: true, eligibility: true, minimumDays: true, nameField: true, daysField: true } });
+    if (!config?.enabled || !layoutField.safeParse(config.nameField).success || !layoutField.nullable().safeParse(config.daysField).success) return [];
+    if (config.finalizedAt) return db.eventCertificate.findMany({ where: { eventId: event.id }, select: { id: true, attendeeKey: true } });
+    const eligible = await eligibleCertificateRecipients(db, current, config);
+    return eligible.map(person => ({ id: `review-${Buffer.from(person.attendeeKey).toString('base64url')}`, attendeeKey: person.attendeeKey }));
   });
   res.json({ success: true, data });
+}
+
+function staffDownloadAvailable(event: Parameters<typeof scheduledEventEnd>[0]) {
+  return event.status !== 'cancelled' && event.recordType !== 'scheduled_source'
+    && event.publicationStatus === 'published' && scheduledEventEnd(event) <= new Date();
 }
 
 export async function getOwnCertificate(req: Request, res: Response) {
@@ -173,7 +184,25 @@ export async function downloadOwnCertificate(req: Request, res: Response) {
 export async function downloadStaffCertificate(req: Request, res: Response) {
   const event = await scopedEvent(req);
   await requireEventCertificates(event);
-  await sendCertificate(res, { id: String(req.params.certificateId), eventId: event.id });
+  const id = String(req.params.certificateId);
+  if (!staffDownloadAvailable(event)) throw new TicketSaleError(409, 'Certificates are available after the event ends.');
+  if (!id.startsWith('review-')) {
+    await sendCertificate(res, { id, eventId: event.id });
+    return;
+  }
+  const key = Buffer.from(id.slice(7), 'base64url').toString('utf8');
+  const snapshot = await withEventInventory(event.id, async db => {
+    const current = await db.event.findUnique({ where: { id: event.id }, include: certificateEventInclude });
+    const config = await db.eventCertificateConfig.findUnique({ where: { eventId: event.id } });
+    if (!current || !staffDownloadAvailable(current) || !config?.enabled || !config.template) throw new TicketSaleError(404, 'Certificate unavailable.');
+    const recipient = config.finalizedAt
+      ? await db.eventCertificate.findUnique({ where: { eventId_attendeeKey: { eventId: event.id, attendeeKey: key } } })
+      : (await eligibleCertificateRecipients(db, current, config)).find(person => person.attendeeKey === key);
+    if (!recipient) throw new TicketSaleError(404, 'This attendee does not meet the certificate eligibility requirements.');
+    return { template: config.template, nameField: layoutField.parse(config.nameField), daysField: layoutField.nullable().parse(config.daysField), recipient };
+  });
+  const output = await renderCertificate(snapshot.template, snapshot.nameField, snapshot.daysField, snapshot.recipient.recipientName, snapshot.recipient.daysAttended, snapshot.recipient.eventDays);
+  res.set('Cache-Control', 'private, no-store').type('application/pdf').attachment('participation-certificate.pdf').send(output);
 }
 
 export async function downloadLinkedCertificate(req: Request, res: Response) {

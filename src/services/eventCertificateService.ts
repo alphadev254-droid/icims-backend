@@ -30,7 +30,7 @@ function eventZone(event: CertificateEvent) {
     ?? normalizeTimeZone(process.env.DEFAULT_TIMEZONE) ?? 'UTC';
 }
 
-function scheduledEventEnd(event: CertificateEvent) {
+export function scheduledEventEnd(event: CertificateEvent) {
   return event.recordType === 'scheduled_occurrence' ? event.endDate
     : zonedDateTimeToUtc(event.endDate, event.endTime || '23:59:59', eventZone(event));
 }
@@ -113,15 +113,16 @@ async function saveQrAttendanceDay(db: Prisma.TransactionClient, eventId: string
   return { day, status: existing?.present ? 'already_present' as const : 'marked_absent' as const };
 }
 
-export async function previewQrAttendanceDay(eventId: string | null | undefined, key: string) {
+export async function previewQrAttendanceDay(eventId: string | null | undefined, key: string, manual = false) {
   if (!eventId) return undefined;
   const event = await prisma.event.findUnique({ where: { id: eventId }, include: certificateEventInclude });
   const config = await prisma.eventCertificateConfig.findUnique({ where: { eventId }, select: { finalizedAt: true } });
   if (!event || event.status === 'cancelled' || config?.finalizedAt) {
     throw new TicketSaleError(409, 'This event is no longer accepting check-ins.');
   }
-  const day = eventDayForInstant(event);
-  if (!certificateEventDays(event).includes(day) || new Date() >= scheduledEventEnd(event)) {
+  const today = eventDayForInstant(event);
+  const day = manual ? certificateEventDays(event).filter(value => value <= today).at(-1) : today;
+  if (!day || !certificateEventDays(event).includes(day) || (!manual && new Date() >= scheduledEventEnd(event))) {
     throw new TicketSaleError(422, 'Use manual attendance to correct an event day outside QR check-in hours.');
   }
   const existing = await prisma.eventAttendanceDay.findUnique({ where: { eventId_attendeeKey_day: { eventId, attendeeKey: key, day } } });
@@ -131,6 +132,7 @@ export async function previewQrAttendanceDay(eventId: string | null | undefined,
 export async function withQrAttendance<T>(
   eventId: string | null | undefined,
   action: (db: Prisma.TransactionClient, recordDay: (key: string) => Promise<Awaited<ReturnType<typeof saveQrAttendanceDay>> | undefined>) => Promise<T>,
+  manual = false,
 ) {
   if (!eventId) return prisma.$transaction(db => action(db, async () => undefined));
   return withEventInventory(eventId, async db => {
@@ -140,8 +142,9 @@ export async function withQrAttendance<T>(
       throw new TicketSaleError(409, 'This event is no longer accepting QR check-ins.');
     }
     const now = new Date();
-    const day = eventDayForInstant(event, now);
-    if (!certificateEventDays(event).includes(day) || now >= scheduledEventEnd(event)) {
+    const today = eventDayForInstant(event, now);
+    const day = manual ? certificateEventDays(event).filter(value => value <= today).at(-1) : today;
+    if (!day || !certificateEventDays(event).includes(day) || (!manual && now >= scheduledEventEnd(event))) {
       throw new TicketSaleError(422, 'QR check-in is only available during the event. Use manual attendance to correct an earlier day.');
     }
     return action(db, key => saveQrAttendanceDay(db, eventId, key, day));
@@ -243,6 +246,61 @@ export async function renderCertificate(
   return Buffer.from(await pdf.save());
 }
 
+export async function eligibleCertificateRecipients(db: Prisma.TransactionClient, event: CertificateEvent, config: { eligibility: string; minimumDays: number | null }, persistInferred = false) {
+  const days = certificateEventDays(event);
+  if (!days.length) return [];
+  const requiredDays = config.eligibility === 'all' ? days.length
+    : config.eligibility === 'minimum' ? config.minimumDays : 1;
+  if (!requiredDays || requiredDays < 1 || requiredDays > days.length) return [];
+
+  const [participants, tickets, checkIns] = await Promise.all([
+    db.attendanceParticipant.findMany({
+      where: { attendance: { eventId: event.id }, status: 'present' },
+      include: { user: { select: { firstName: true, lastName: true, email: true } }, eventTicket: { select: { status: true } } },
+    }),
+    db.eventTicket.findMany({
+      where: { eventId: event.id, attended: true, status: { in: ['confirmed', 'used'] } },
+      include: {
+        user: { select: { firstName: true, lastName: true, email: true } },
+        attendanceParticipants: { select: { id: true }, take: 1 },
+      },
+    }),
+    db.eventAttendanceDay.findMany({ where: { eventId: event.id, day: { in: days } } }),
+  ]);
+  const roster = new Map<string, { userId: string | null; name: string; email: string | null; checkedInAt: Date }>();
+  for (const person of [
+    ...participants.filter(person => person.eventTicket?.status !== 'cancelled'),
+    ...tickets.filter(ticket => !ticket.attendanceParticipants.length).map(ticket => ({ ...ticket, eventTicketId: ticket.id })),
+  ]) {
+    const name = person.user ? `${person.user.firstName} ${person.user.lastName}`.trim() : person.guestName?.trim();
+    if (name) roster.set(attendeeKey(person), {
+      name, email: person.user?.email || person.guestEmail, userId: person.userId,
+      checkedInAt: 'checkedInAt' in person ? person.checkedInAt : person.attendedAt ?? event.date,
+    });
+  }
+  const dayCounts = new Map<string, number>();
+  const recordedAttendees = new Set<string>();
+  for (const item of checkIns) {
+    recordedAttendees.add(item.attendeeKey);
+    if (item.present) dayCounts.set(item.attendeeKey, (dayCounts.get(item.attendeeKey) ?? 0) + 1);
+  }
+  const inferredAttendance = [...roster].flatMap(([key, person]) => {
+    if (recordedAttendees.has(key)) return [];
+    const day = days.length === 1 ? days[0] : eventDayForInstant(event, person.checkedInAt);
+    return days.includes(day) ? [{ eventId: event.id, attendeeKey: key, day }] : [];
+  });
+  if (inferredAttendance.length) {
+    if (persistInferred) await db.eventAttendanceDay.createMany({ data: inferredAttendance, skipDuplicates: true });
+    for (const item of inferredAttendance) dayCounts.set(item.attendeeKey, 1);
+  }
+  return [...roster].flatMap(([key, person]) => {
+    const attended = dayCounts.get(key) ?? 0;
+    if (attended < requiredDays) return [];
+    return [{ eventId: event.id, attendeeKey: key, userId: person.userId, recipientName: person.name,
+      email: person.email, daysAttended: attended, eventDays: days.length }];
+  });
+}
+
 export async function issueEventCertificates(candidate: CertificateEvent) {
   if (certificateIssueTime(candidate) > new Date()) return;
   await withEventInventory(candidate.id, async db => {
@@ -257,56 +315,8 @@ export async function issueEventCertificates(candidate: CertificateEvent) {
     });
     if (!config?.enabled || config.finalizedAt || !layoutField.safeParse(config.nameField).success
       || !layoutField.nullable().safeParse(config.daysField).success) return;
-    const requiredDays = config.eligibility === 'all' ? days.length
-      : config.eligibility === 'minimum' ? config.minimumDays : 1;
-    if (!requiredDays || requiredDays < 1 || requiredDays > days.length) return;
-
-    const [participants, tickets, checkIns] = await Promise.all([
-      db.attendanceParticipant.findMany({
-        where: { attendance: { eventId: event.id }, status: 'present' },
-        include: { user: { select: { firstName: true, lastName: true, email: true } }, eventTicket: { select: { status: true } } },
-      }),
-      db.eventTicket.findMany({
-        where: { eventId: event.id, attended: true, status: { in: ['confirmed', 'used'] } },
-        include: {
-          user: { select: { firstName: true, lastName: true, email: true } },
-          attendanceParticipants: { select: { id: true }, take: 1 },
-        },
-      }),
-      db.eventAttendanceDay.findMany({ where: { eventId: event.id, day: { in: days } } }),
-    ]);
-    const roster = new Map<string, { userId: string | null; name: string; email: string | null; checkedInAt: Date }>();
-    for (const person of [
-      ...participants.filter(person => person.eventTicket?.status !== 'cancelled'),
-      ...tickets.filter(ticket => !ticket.attendanceParticipants.length).map(ticket => ({ ...ticket, eventTicketId: ticket.id })),
-    ]) {
-      const name = person.user ? `${person.user.firstName} ${person.user.lastName}`.trim() : person.guestName?.trim();
-      if (name) roster.set(attendeeKey(person), {
-        name, email: person.user?.email || person.guestEmail, userId: person.userId,
-        checkedInAt: 'checkedInAt' in person ? person.checkedInAt : person.attendedAt ?? event.date,
-      });
-    }
-    const dayCounts = new Map<string, number>();
-    const recordedAttendees = new Set<string>();
-    for (const item of checkIns) {
-      recordedAttendees.add(item.attendeeKey);
-      if (item.present) dayCounts.set(item.attendeeKey, (dayCounts.get(item.attendeeKey) ?? 0) + 1);
-    }
-    const inferredAttendance = [...roster].flatMap(([key, person]) => {
-      if (recordedAttendees.has(key)) return [];
-      const day = days.length === 1 ? days[0] : eventDayForInstant(event, person.checkedInAt);
-      return days.includes(day) ? [{ eventId: event.id, attendeeKey: key, day }] : [];
-    });
-    if (inferredAttendance.length) {
-      await db.eventAttendanceDay.createMany({ data: inferredAttendance, skipDuplicates: true });
-      for (const item of inferredAttendance) dayCounts.set(item.attendeeKey, 1);
-    }
-    const certificates = [...roster].flatMap(([key, person]) => {
-      const attended = dayCounts.get(key) ?? 0;
-      if (attended < requiredDays) return [];
-      return [{ eventId: event.id, attendeeKey: key, userId: person.userId, recipientName: person.name,
-        email: person.email, daysAttended: attended, eventDays: days.length, downloadToken: randomBytes(32).toString('hex') }];
-    });
+    const recipients = await eligibleCertificateRecipients(db, event, config, true);
+    const certificates = recipients.map(recipient => ({ ...recipient, downloadToken: randomBytes(32).toString('hex') }));
     if (certificates.length) await db.eventCertificate.createMany({ data: certificates, skipDuplicates: true });
     await db.eventCertificateConfig.update({ where: { eventId: event.id }, data: { finalizedAt: new Date() } });
   });

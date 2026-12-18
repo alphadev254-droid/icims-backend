@@ -89,6 +89,7 @@ const manualVisitorSchema = guestCheckInSchema.extend({ day: attendanceDaySchema
 const ticketScanSchema = z.object({
   ticket: z.string().trim().min(1, 'Ticket number or QR value is required'),
   preview: z.boolean().optional(),
+  manual: z.boolean().optional(),
 });
 
 const attendanceListSelect = {
@@ -2064,11 +2065,12 @@ export async function scanEventTicketAttendance(req: Request, res: Response, sha
   }
 
   const attendance = access.record;
+  const manual = !shared && parsed.data.manual === true;
   if (!attendance.eventId) {
     res.status(400).json({ success: false, message: 'Ticket scanning is only available for event attendance' });
     return;
   }
-  if (!isQrOpen(attendance)) {
+  if (!manual && !isQrOpen(attendance)) {
     res.status(400).json({ success: false, message: 'This attendance QR session is not active' });
     return;
   }
@@ -2135,7 +2137,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response, sha
       return;
     }
     if (parsed.data.preview) {
-      const eventDay = await previewQrAttendanceDay(ticket.eventId, attendeeKey(existingByTicket));
+      const eventDay = await previewQrAttendanceDay(ticket.eventId, attendeeKey(existingByTicket), manual);
       res.json({ success: true, data: existingByTicket, alreadyCheckedIn: true, eventDay });
       return;
     }
@@ -2143,7 +2145,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response, sha
       const result = await recordDay(attendeeKey(existingByTicket));
       if (result?.status === 'recorded') await shared?.consume(tx);
       return result;
-    });
+    }, manual);
     res.json({ success: true, data: existingByTicket, alreadyCheckedIn: true, eventDay });
     return;
   }
@@ -2157,7 +2159,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response, sha
       res.status(403).json({ success: false, message: 'Matched member belongs to a church not linked to this attendance' });
       return;
     }
-    const eventDay = await previewQrAttendanceDay(ticket.eventId, attendeeKey({ id: ticket.id, userId: matchedMember?.id, eventTicketId: ticket.id }));
+    const eventDay = await previewQrAttendanceDay(ticket.eventId, attendeeKey({ id: ticket.id, userId: matchedMember?.id, eventTicketId: ticket.id }), manual);
     res.json({ success: true, data: {
       attendanceId, user: matchedMember, guestName: ticket.guestName, guestEmail: ticket.guestEmail,
       guestPhone: ticket.guestPhone, guestGender: ticket.guestGender,
@@ -2194,7 +2196,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response, sha
           data: { eventTicketId: ticket.id },
         });
         return { data: { ...existingMember, eventTicket: checkedIn }, eventDay: await recordDay(attendeeKey(existingMember)) };
-      });
+      }, manual);
       res.json({
         success: true,
         ...result,
@@ -2228,7 +2230,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response, sha
         data: attendanceIncrementData(checkIn.count || !ticket.guestGender ? matchedMember.gender : null, ageBucketForMember(matchedMember), false, checkIn.count > 0),
       });
       return { data: created, eventDay: await recordDay(attendeeKey(created)) };
-    });
+    }, manual);
 
     res.status(201).json({ success: true, ...result });
     return;
@@ -2261,7 +2263,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response, sha
       data: attendanceIncrementData(checkIn.count ? ticket.guestGender : null, null, true, checkIn.count > 0),
     });
     return { data: created, eventDay: await recordDay(attendeeKey(created)) };
-  });
+  }, manual);
 
   res.status(201).json({ success: true, ...result });
 }
