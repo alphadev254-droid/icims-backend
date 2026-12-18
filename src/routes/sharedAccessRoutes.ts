@@ -20,7 +20,9 @@ import {
   searchMembersByScannerLink,
   addMembersByScannerLink,
 } from '../controllers/sharedAccessController';
-import { authenticate } from '../middleware/auth';
+import { authenticate, authorizePermission } from '../middleware/auth';
+import { simpleRateLimit } from '../middleware/simpleRateLimit';
+import { asyncRoute } from '../middleware/asyncRoute';
 
 // ─── Protected routes (require authentication) ─────────────────────────────
 
@@ -28,7 +30,7 @@ const protectedRouter = Router();
 protectedRouter.use(authenticate);
 
 protectedRouter.post('/generate', generateLink);
-protectedRouter.post('/attendance/:attendanceId/scanner-link', generateAttendanceScannerLink);
+protectedRouter.post('/attendance/:attendanceId/scanner-link', authorizePermission('attendance:update'), generateAttendanceScannerLink);
 protectedRouter.post('/attendance/:attendanceId/entry-link', generateAttendanceEntryLink);
 protectedRouter.get('/my-links', getMyLinks);
 protectedRouter.delete('/:id/revoke', revokeLink);
@@ -43,9 +45,9 @@ publicRouter.get('/validate/:token', validateLink);
 publicRouter.post('/submit/:token', submitAttendance);
 publicRouter.post('/:token/verify-code', verifyLinkCode);
 publicRouter.get('/:token/scanner-attendance', getScannerAttendanceByLink);
-publicRouter.post('/:token/scan-member', scanMemberByScannerLink);
+publicRouter.post('/:token/scan-member', simpleRateLimit({ keyPrefix: 'shared_scanner_scan', windowMs: 60_000, max: 180 }), asyncRoute(scanMemberByScannerLink));
 publicRouter.get('/:token/member-search', searchMembersByScannerLink);
-publicRouter.post('/:token/manual-members', addMembersByScannerLink);
+publicRouter.post('/:token/manual-members', asyncRoute(addMembersByScannerLink));
 publicRouter.get('/:token/attendance', getAttendanceByLink);
 publicRouter.put('/:token/attendance/:id', updateAttendanceByLink);
 publicRouter.get('/:token/attendance/:id/visitors', getVisitorsByLink);

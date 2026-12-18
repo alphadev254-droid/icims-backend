@@ -5,6 +5,11 @@ import { z } from 'zod';
 import prisma from '../lib/prisma';
 import { getAccessibleChurchIds } from '../lib/churchScope';
 import { searchActiveMembers } from '../lib/memberSearch';
+import { scanMemberAttendanceQr, scanEventTicketAttendance } from './attendanceController';
+import { TicketSaleError } from '../lib/eventTicketCategories';
+import { attendeeKey, withQrAttendance } from '../services/eventCertificateService';
+import { hasFeature } from '../lib/packageChecker';
+import type { Prisma } from '@prisma/client';
 
 // ─── Protected: Generate a new shared access link ──────────────────────────
 
@@ -817,15 +822,11 @@ async function getScannerAttendanceContext(token: string, accessCode?: string) {
 }
 export async function getScannerAttendanceByLink(req: Request, res: Response): Promise<void> {
   const token = String(req.params.token);
-  const { link, error } = await verifyLink(token);
-  if (error) { res.status(error.status).json({ success: false, message: error.message }); return; }
-  if (link.type !== 'attendance_scanner') {
-    res.status(400).json({ success: false, message: 'This is not a scanner link' });
-    return;
-  }
+  const context = await getScannerAttendanceContext(token, typeof req.query.accessCode === 'string' ? req.query.accessCode : undefined);
+  if (context.error) { res.status(context.error.status).json({ success: false, message: context.error.message }); return; }
   const attendance = await prisma.attendance.findFirst({
-    where: { sharedAccessLinkId: link.id },
-    include: { church: { select: { id: true, name: true } }, _count: { select: { participants: true } } },
+    where: { id: context.attendance.id },
+    select: { id: true, eventId: true, serviceType: true, church: { select: { id: true, name: true } }, event: { select: { id: true, title: true, requiresTicket: true } }, _count: { select: { participants: true } } },
   });
   if (!attendance) {
     res.status(404).json({ success: false, message: 'Attendance record not found' });
@@ -851,6 +852,21 @@ export async function searchMembersByScannerLink(req: Request, res: Response): P
   }
 
   const linkedChurchIds = await getAttendanceLinkedChurchIds(attendance);
+  if (attendance.eventId) {
+    const event = await prisma.event.findUnique({ where: { id: attendance.eventId }, select: { requiresTicket: true } });
+    if (event?.requiresTicket) {
+      const where: Prisma.EventTicketWhereInput = {
+        eventId: attendance.eventId, churchId: { in: linkedChurchIds }, status: { in: ['confirmed', 'used'] },
+        OR: [{ guestName: { contains: q } }, { guestEmail: { contains: q } }, { guestPhone: { contains: q } }, { ticketNumber: { contains: q } },
+          { user: { OR: [{ firstName: { contains: q } }, { lastName: { contains: q } }, { email: { contains: q } }, { phone: { contains: q } }] } }],
+      };
+      const [tickets, total] = await Promise.all([prisma.eventTicket.findMany({ where, skip: (page - 1) * limit, take: limit,
+        orderBy: { ticketNumber: 'asc' }, select: { id: true, ticketNumber: true, guestName: true, guestEmail: true, guestPhone: true, user: { select: { firstName: true, lastName: true, email: true, phone: true } } } }),
+        prisma.eventTicket.count({ where })]);
+      res.json({ success: true, data: tickets.map(ticket => ({ id: ticket.id, ticketNumber: ticket.ticketNumber, firstName: ticket.user?.firstName ?? ticket.guestName, lastName: ticket.user?.lastName ?? '', email: ticket.user?.email ?? ticket.guestEmail, phone: ticket.user?.phone ?? ticket.guestPhone })), pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } });
+      return;
+    }
+  }
   const { members, total } = await searchActiveMembers({ churchIds: linkedChurchIds, query: q, page, limit });
 
   const participantDelegate = (prisma as any).attendanceParticipant;
@@ -880,6 +896,10 @@ export async function addMembersByScannerLink(req: Request, res: Response): Prom
   const context = await getScannerAttendanceContext(token, parsed.data.accessCode);
   if (context.error) { res.status(context.error.status).json({ success: false, message: context.error.message }); return; }
   const { link, attendance } = context;
+  if (attendance.eventId) {
+    const event = await prisma.event.findUnique({ where: { id: attendance.eventId }, select: { requiresTicket: true } });
+    if (event?.requiresTicket) throw new TicketSaleError(422, 'Select a registered ticket from the event roster.');
+  }
 
   const userIds = Array.from(new Set(parsed.data.userIds));
   const linkedChurchIds = await getAttendanceLinkedChurchIds(attendance);
@@ -901,7 +921,7 @@ export async function addMembersByScannerLink(req: Request, res: Response): Prom
   const existingIds = new Set(existing.map((participant: any) => participant.userId));
   const membersToAdd = members.filter(member => !existingIds.has(member.id));
 
-  const created = await prisma.$transaction(async (tx) => {
+  const created = await withQrAttendance(attendance.eventId, async (tx, recordDay) => {
     const rows = [];
     let incrementData: any = {};
 
@@ -923,7 +943,21 @@ export async function addMembersByScannerLink(req: Request, res: Response): Prom
 
     if (rows.length) {
       await (tx.attendance as any).update({ where: { id: attendance.id }, data: incrementData });
-      await tx.sharedAccessLink.update({ where: { id: link.id }, data: { useCount: { increment: rows.length }, lastUsedAt: new Date() } });
+    }
+    let uses = attendance.eventId ? 0 : rows.length;
+    if (attendance.eventId) {
+      for (const member of members) {
+        const result = await recordDay(attendeeKey({ id: member.id, userId: member.id }));
+        if (result?.status === 'recorded') uses += 1;
+      }
+    }
+    if (uses) {
+      const changed = await tx.sharedAccessLink.updateMany({
+        where: { id: link.id, isActive: true, validFrom: { lte: new Date() }, expiresAt: { gte: new Date() }, accessCode: link.accessCode,
+          ...(link.usageLimit != null ? { usageLimit: link.usageLimit, useCount: { lte: link.usageLimit - uses } } : { usageLimit: null }) },
+        data: { useCount: { increment: uses }, lastUsedAt: new Date() },
+      });
+      if (!changed.count) throw new TicketSaleError(410, 'Scanner link usage limit reached or link expired.');
     }
 
     return rows;
@@ -932,77 +966,29 @@ export async function addMembersByScannerLink(req: Request, res: Response): Prom
   res.status(201).json({ success: true, data: created, created: created.length, skipped: userIds.length - created.length });
 }
 export async function scanMemberByScannerLink(req: Request, res: Response): Promise<void> {
-  const token = String(req.params.token);
-  const rawToken = typeof req.body?.memberQr === 'string' ? req.body.memberQr : '';
-  const memberToken = extractQrToken(rawToken);
-  if (!memberToken) {
-    res.status(400).json({ success: false, message: 'Member QR token is required' });
-    return;
-  }
-
-  const { link, error } = await verifyLink(token);
-  if (error) { res.status(error.status).json({ success: false, message: error.message }); return; }
-  if (link.type !== 'attendance_scanner') {
-    res.status(400).json({ success: false, message: 'This is not a scanner link' });
-    return;
-  }
-  const codeOk = await verifyCodeIfNeeded(link, req.body?.accessCode);
-  if (!codeOk) {
-    res.status(401).json({ success: false, message: 'Access code is required' });
-    return;
-  }
-
-  const attendance = await prisma.attendance.findFirst({ where: { sharedAccessLinkId: link.id } });
-  if (!attendance) {
-    res.status(404).json({ success: false, message: 'Attendance record not found' });
-    return;
-  }
-
-  const member = await prisma.user.findUnique({
-    where: { attendanceQrToken: memberToken } as any,
-    select: { id: true, churchId: true, firstName: true, lastName: true, email: true, phone: true, memberType: true, gender: true, dateOfBirth: true, status: true, loginEnabled: true },
-  });
-  if (!member || member.status !== 'active' || member.loginEnabled === false) {
-    res.status(404).json({ success: false, message: 'Member QR not found or inactive' });
-    return;
-  }
-  if (!(await attendanceAcceptsChurch(attendance, member.churchId))) {
-    res.status(403).json({ success: false, message: 'This member belongs to a church not linked to this attendance' });
-    return;
-  }
-
-  const participantDelegate = (prisma as any).attendanceParticipant;
-  const existing = await participantDelegate.findUnique({
-    where: { attendanceId_userId: { attendanceId: attendance.id, userId: member.id } },
-    include: { user: { select: { firstName: true, lastName: true, email: true, phone: true, memberType: true, gender: true, dateOfBirth: true } } },
-  });
-  if (existing) {
-    res.json({ success: true, data: existing, alreadyCheckedIn: true });
-    return;
-  }
-
-  const participant = await prisma.$transaction(async (tx) => {
-    const created = await (tx as any).attendanceParticipant.create({
-      data: {
-        attendanceId: attendance.id,
-        sourceChurchId: member.churchId,
-        userId: member.id,
-        checkInMethod: 'shared_scanner',
-      },
-      include: { user: { select: { firstName: true, lastName: true, email: true, phone: true, memberType: true, gender: true, dateOfBirth: true } } },
+  const parsed = z.object({ memberQr: z.string().trim().min(1).max(512), accessCode: z.string().optional(), mode: z.enum(['member', 'ticket']).default('member'), preview: z.boolean().default(false) }).safeParse(req.body);
+  if (!parsed.success) { res.status(400).json({ success: false, message: 'Invalid scanner request' }); return; }
+  const context = await getScannerAttendanceContext(String(req.params.token), parsed.data.accessCode);
+  if (context.error) { res.status(context.error.status).json({ success: false, message: context.error.message }); return; }
+  const { attendance, link } = context;
+  const consume = async (db: Prisma.TransactionClient) => {
+    const changed = await db.sharedAccessLink.updateMany({
+      where: { id: link.id, isActive: true, validFrom: { lte: new Date() }, expiresAt: { gte: new Date() },
+        accessCode: link.accessCode, ...(link.usageLimit != null ? { useCount: { lt: link.usageLimit }, usageLimit: link.usageLimit } : { usageLimit: null }) },
+      data: { useCount: { increment: 1 }, lastUsedAt: new Date() },
     });
-    await (tx.attendance as any).update({
-      where: { id: attendance.id },
-      data: attendanceIncrementData(member.gender, ageBucketForMember(member)),
-    });
-    await tx.sharedAccessLink.update({ where: { id: link.id }, data: { useCount: { increment: 1 }, lastUsedAt: new Date() } });
-    return created;
-  });
-
-  res.status(201).json({ success: true, data: participant });
+    if (!changed.count) throw new TicketSaleError(410, 'Scanner link is no longer available.');
+  };
+  req.body = { ...req.body, token: parsed.data.memberQr, ticket: parsed.data.memberQr, preview: parsed.data.preview };
+  if (parsed.data.mode === 'ticket') {
+    const church = await prisma.church.findUnique({ where: { id: attendance.churchId }, select: { ministryAdminId: true } });
+    if (!church?.ministryAdminId || !await hasFeature(church.ministryAdminId, 'event_ticket_scanning')) {
+      throw new TicketSaleError(403, 'Ticket scanning is unavailable for this event.');
+    }
+    return scanEventTicketAttendance(req, res, { attendance, consume });
+  }
+  return scanMemberAttendanceQr(req, res, { attendance, consume });
 }
-
-// ─── Public: Update attendance record via a valid token ───────────────────
 
 export async function updateAttendanceByLink(req: Request, res: Response): Promise<void> {
   const token = String(req.params.token);

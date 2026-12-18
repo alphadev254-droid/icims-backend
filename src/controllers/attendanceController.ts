@@ -1937,8 +1937,13 @@ export async function checkInGuestByQr(req: Request, res: Response): Promise<voi
   res.status(201).json({ success: true, data: participant });
 }
 
-export async function scanMemberAttendanceQr(req: Request, res: Response): Promise<void> {
-  const attendanceId = String(req.params.id);
+type SharedScannerContext = {
+  attendance: NonNullable<Awaited<ReturnType<typeof prisma.attendance.findUnique>>>;
+  consume: (db: Prisma.TransactionClient) => Promise<void>;
+};
+
+export async function scanMemberAttendanceQr(req: Request, res: Response, shared?: SharedScannerContext): Promise<void> {
+  const attendanceId = shared?.attendance.id ?? String(req.params.id);
   const rawToken = typeof req.body?.token === 'string' ? req.body.token : '';
   const token = extractQrToken(rawToken);
   if (!token) {
@@ -1946,7 +1951,7 @@ export async function scanMemberAttendanceQr(req: Request, res: Response): Promi
     return;
   }
 
-  const access = await assertAttendanceAccess(req, attendanceId);
+  const access = shared ? { ok: true as const, record: shared.attendance } : await assertAttendanceAccess(req, attendanceId);
   if (!access.ok) {
     res.status(access.status).json({ success: false, message: access.message });
     return;
@@ -1997,12 +2002,17 @@ export async function scanMemberAttendanceQr(req: Request, res: Response): Promi
   }
 
   if (existing) {
-    const eventDay = await withQrAttendance(attendance.eventId, (_tx, recordDay) => recordDay(attendeeKey(existing)));
+    const eventDay = await withQrAttendance(attendance.eventId, async (tx, recordDay) => {
+      const result = await recordDay(attendeeKey(existing));
+      if (result?.status === 'recorded') await shared?.consume(tx);
+      return result;
+    });
     res.json({ success: true, data: existing, alreadyCheckedIn: true, eventDay });
     return;
   }
 
   const result = await withQrAttendance(attendance.eventId, async (tx, recordDay) => {
+    await shared?.consume(tx);
     const created = await (tx as any).attendanceParticipant.create({
       data: {
         attendanceId,
@@ -2022,15 +2032,15 @@ export async function scanMemberAttendanceQr(req: Request, res: Response): Promi
   res.status(201).json({ success: true, ...result });
 }
 
-export async function scanEventTicketAttendance(req: Request, res: Response): Promise<void> {
-  const attendanceId = String(req.params.id);
+export async function scanEventTicketAttendance(req: Request, res: Response, shared?: SharedScannerContext): Promise<void> {
+  const attendanceId = shared?.attendance.id ?? String(req.params.id);
   const parsed = ticketScanSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ success: false, message: parsed.error.errors[0].message });
     return;
   }
 
-  const access = await assertAttendanceAccess(req, attendanceId);
+  const access = shared ? { ok: true as const, record: shared.attendance } : await assertAttendanceAccess(req, attendanceId);
   if (!access.ok) {
     res.status(access.status).json({ success: false, message: access.message });
     return;
@@ -2112,7 +2122,11 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
       res.json({ success: true, data: existingByTicket, alreadyCheckedIn: true, eventDay });
       return;
     }
-    const eventDay = await withQrAttendance(ticket.eventId, (_tx, recordDay) => recordDay(attendeeKey(existingByTicket)));
+    const eventDay = await withQrAttendance(ticket.eventId, async (tx, recordDay) => {
+      const result = await recordDay(attendeeKey(existingByTicket));
+      if (result?.status === 'recorded') await shared?.consume(tx);
+      return result;
+    });
     res.json({ success: true, data: existingByTicket, alreadyCheckedIn: true, eventDay });
     return;
   }
@@ -2152,6 +2166,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
     });
     if (existingMember) {
       const result = await withQrAttendance(ticket.eventId, async (tx, recordDay) => {
+        await shared?.consume(tx);
         const checkedIn = await tx.eventTicket.update({
           where: { id: ticket.id },
           data: { attended: true, attendedAt: ticket.attendedAt || new Date() },
@@ -2172,6 +2187,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
     }
 
     const result = await withQrAttendance(ticket.eventId, async (tx, recordDay) => {
+      await shared?.consume(tx);
       const checkIn = await tx.eventTicket.updateMany({
         where: { id: ticket.id, attended: false },
         data: { attended: true, attendedAt: new Date() },
@@ -2202,6 +2218,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
   }
 
   const result = await withQrAttendance(ticket.eventId, async (tx, recordDay) => {
+    await shared?.consume(tx);
     const checkIn = await tx.eventTicket.updateMany({
       where: { id: ticket.id, attended: false },
       data: { attended: true, attendedAt: new Date() },
