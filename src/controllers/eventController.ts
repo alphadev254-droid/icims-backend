@@ -9,7 +9,7 @@ import { generateTicketPDF } from '../lib/ticketPDF';
 import { getCurrency, getPaymentGatewayByChurch } from '../utils/gatewayRouter';
 import { createEventTicketWithUniqueNumber } from '../lib/eventTickets';
 import { categoryWrite, checkTicketStock, issueTickets, publicCategorySelection, resolveTicketCategory, TicketSaleError, ticketCategoriesInput, withCategoryAvailability, withEventInventory } from '../lib/eventTicketCategories';
-import { attendeeKey, withManualAttendance } from '../services/eventCertificateService';
+import { attendeeKey, certificateEventInclude, eventDayForInstant, withManualAttendance } from '../services/eventCertificateService';
 import { listTicketAffiliations, snapshotTicketAffiliation, ticketAffiliationSchema } from '../lib/eventTicketAffiliation';
 import { groupByDateRanges } from '../lib/dateGrouping';
 import { queueChurchPush } from '../lib/notificationQueue';
@@ -1339,7 +1339,7 @@ export async function getEventTickets(req: Request, res: Response): Promise<void
   const accessibleChurchIds = await actorChurchIds(req);
   const accessible = await prisma.event.findFirst({
     where: { id: eventId, OR: [{ churchId: { in: accessibleChurchIds } }, { linkedChurches: { some: { churchId: { in: accessibleChurchIds } } } }] },
-    select: { id: true },
+    include: certificateEventInclude,
   });
   if (!accessible) { res.status(404).json({ success: false, message: 'Event not found.' }); return; }
   const churchId = typeof req.query.churchId === 'string' ? req.query.churchId : undefined;
@@ -1385,9 +1385,15 @@ export async function getEventTickets(req: Request, res: Response): Promise<void
     },
     orderBy: { createdAt: 'desc' },
   });
-  res.json({ success: true, data: tickets.map(({ attendanceParticipants, ...ticket }) => ({
-    ...ticket, certificateUserId: ticket.user?.id ?? attendanceParticipants[0]?.userId ?? null,
-  })) });
+  const day = eventDayForInstant(accessible);
+  const dailyAttendance = await prisma.eventAttendanceDay.findMany({ where: { eventId, day }, select: { attendeeKey: true, present: true } });
+  const dailyStatus = new Map(dailyAttendance.map(row => [row.attendeeKey, row.present]));
+  res.json({ success: true, data: tickets.map(({ attendanceParticipants, ...ticket }) => {
+    const certificateUserId = ticket.user?.id ?? attendanceParticipants[0]?.userId ?? null;
+    const key = attendeeKey({ id: ticket.id, userId: certificateUserId, eventTicketId: ticket.id });
+    const present = dailyStatus.get(key);
+    return { ...ticket, certificateUserId, checkedInToday: present === true, markedAbsentToday: present === false };
+  }) });
 }
 
 export async function markAttendance(req: Request, res: Response): Promise<void> {

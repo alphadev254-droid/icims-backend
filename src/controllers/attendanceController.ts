@@ -7,7 +7,7 @@ import { getAccessibleChurchIds } from '../lib/churchScope';
 import { searchActiveMembers } from '../lib/memberSearch';
 import { dateRangeInTimeZone, resolveTimeZone } from '../lib/timezone';
 import { withEventInventory } from '../lib/eventTicketCategories';
-import { attendeeKey, previewQrAttendanceDay, recordCurrentEventDay, withManualAttendance, withQrAttendance } from '../services/eventCertificateService';
+import { attendeeKey, certificateEventInclude, eventDayForInstant, previewQrAttendanceDay, recordCurrentEventDay, withManualAttendance, withQrAttendance } from '../services/eventCertificateService';
 
 const visitorSchema = z.object({
   name: z.string().min(1, 'Visitor name required'),
@@ -1341,6 +1341,14 @@ export async function getAttendanceParticipants(req: Request, res: Response): Pr
     attendanceId,
     ...(participantType === 'new_converts' ? { isNewConvert: true } : {}),
   };
+  const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 120) : '';
+  if (q) {
+    participantWhere.OR = [
+      { guestName: { contains: q } }, { guestEmail: { contains: q } }, { guestPhone: { contains: q } },
+      { user: { OR: [{ firstName: { contains: q } }, { lastName: { contains: q } }, { email: { contains: q } }, { phone: { contains: q } }] } },
+      { eventTicket: { ticketNumber: { contains: q } } },
+    ];
+  }
 
   const participantDelegate = (prisma as any).attendanceParticipant;
   const participants = await participantDelegate.findMany({
@@ -1489,10 +1497,19 @@ export async function searchAttendanceMembers(req: Request, res: Response): Prom
       })
     : [];
   const checkedInIds = new Set(existing.map((participant: any) => participant.userId));
+  let dailyStatus: Map<string, boolean> | undefined;
+  if (req.query.scanner === 'true' && access.record.eventId) {
+    const event = await prisma.event.findUnique({ where: { id: access.record.eventId }, include: certificateEventInclude });
+    if (event) {
+      const rows = await prisma.eventAttendanceDay.findMany({ where: { eventId: event.id, day: eventDayForInstant(event), attendeeKey: { in: members.map(member => `user:${member.id}`) } }, select: { attendeeKey: true, present: true } });
+      dailyStatus = new Map(rows.map(row => [row.attendeeKey, row.present]));
+    }
+  }
 
   res.json({
     success: true,
-    data: members.map(member => ({ ...member, alreadyCheckedIn: checkedInIds.has(member.id) })),
+    data: members.map(member => ({ ...member, alreadyCheckedIn: dailyStatus ? dailyStatus.get(`user:${member.id}`) === true : checkedInIds.has(member.id),
+      markedAbsentToday: dailyStatus?.get(`user:${member.id}`) === false })),
     pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
   });
 }
