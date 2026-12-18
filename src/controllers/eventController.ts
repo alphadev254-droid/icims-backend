@@ -1373,13 +1373,14 @@ export async function getEventTickets(req: Request, res: Response): Promise<void
       guestName: true,
       guestEmail: true,
       guestPhone: true,
+      guestGender: true,
       attendeeAffiliation: true,
       attendeeChurchId: true,
       attendeeChurchName: true,
       _count: { select: { attendanceParticipants: true } },
       attendanceParticipants: { select: { userId: true }, take: 1 },
       church: { select: { id: true, name: true } },
-      user: { select: { id: true, firstName: true, lastName: true, email: true, phone: true } },
+      user: { select: { id: true, firstName: true, lastName: true, email: true, phone: true, gender: true } },
       transaction: { select: { amount: true, baseAmount: true, currency: true, paymentMethod: true, status: true } },
     },
     orderBy: { createdAt: 'desc' },
@@ -1406,7 +1407,7 @@ export async function markAttendance(req: Request, res: Response): Promise<void>
   const scope: Prisma.EventTicketWhereInput = { id: ticketId, churchId: { in: churchIds }, event: eventAccessWhere(churchIds) };
   const ticket = await prisma.eventTicket.findFirst({
     where: scope,
-    select: { id: true, eventId: true, status: true, _count: { select: { attendanceParticipants: true } } },
+    select: { id: true, eventId: true, status: true, guestGender: true, _count: { select: { attendanceParticipants: true } } },
   });
   if (!ticket) {
     res.status(404).json({ success: false, message: 'Ticket not found' });
@@ -1431,6 +1432,13 @@ export async function markAttendance(req: Request, res: Response): Promise<void>
           where: { id: record.id, ...(attended ? {} : { totalAttendees: { gt: 0 } }) },
           data: { totalAttendees: { increment: attended ? 1 : -1 } },
         });
+        const genderField = ticket.guestGender === 'male' ? 'maleCount' : ticket.guestGender === 'female' ? 'femaleCount' : undefined;
+        if (genderField) {
+          await tx.attendance.updateMany({
+            where: { id: record.id, ...(attended ? {} : { [genderField]: { gt: 0 } }) },
+            data: { [genderField]: { increment: attended ? 1 : -1 } },
+          });
+        }
       }
     }
     const updatedTicket = await tx.eventTicket.findFirst({

@@ -7,7 +7,7 @@ import { getAccessibleChurchIds } from '../lib/churchScope';
 import { searchActiveMembers } from '../lib/memberSearch';
 import { dateRangeInTimeZone, resolveTimeZone } from '../lib/timezone';
 import { withEventInventory } from '../lib/eventTicketCategories';
-import { attendeeKey, recordCurrentEventDay, withManualAttendance, withQrAttendance } from '../services/eventCertificateService';
+import { attendeeKey, previewQrAttendanceDay, recordCurrentEventDay, withManualAttendance, withQrAttendance } from '../services/eventCertificateService';
 
 const visitorSchema = z.object({
   name: z.string().min(1, 'Visitor name required'),
@@ -88,6 +88,7 @@ const manualVisitorSchema = guestCheckInSchema.extend({ day: attendanceDaySchema
 
 const ticketScanSchema = z.object({
   ticket: z.string().trim().min(1, 'Ticket number or QR value is required'),
+  preview: z.boolean().optional(),
 });
 
 const attendanceListSelect = {
@@ -191,6 +192,18 @@ function attendanceIncrementData(gender?: string | null, ageBucket?: string | nu
   }
   if (isGuest) data.newVisitors = { increment: 1 };
   return data;
+}
+
+async function getCheckedInTicketGuestCounts(db: Prisma.TransactionClient, eventId: string) {
+  const groups = await db.eventTicket.groupBy({
+    by: ['guestGender'],
+    where: { eventId, attended: true, status: { in: ['confirmed', 'used'] }, guestGender: { in: ['male', 'female'] } },
+    _count: { _all: true },
+  });
+  return {
+    maleCount: groups.find(group => group.guestGender === 'male')?._count._all ?? 0,
+    femaleCount: groups.find(group => group.guestGender === 'female')?._count._all ?? 0,
+  };
 }
 
 const visitorParticipantMethods = ['visitor_detail', 'legacy_visitor'];
@@ -933,7 +946,7 @@ export async function createAttendance(req: Request, res: Response): Promise<voi
       }
 
       const record = await db.attendance.create({
-        data: { ...data, churchId: targetChurchId, eventId, date: attendanceDate, totalAttendees: ticketCount, serviceType: data.serviceType || 'Event' },
+        data: { ...data, ...await getCheckedInTicketGuestCounts(db, eventId), churchId: targetChurchId, eventId, date: attendanceDate, totalAttendees: ticketCount, serviceType: data.serviceType || 'Event' },
       });
       return { record, created: true };
     });
@@ -1104,6 +1117,7 @@ export async function startQrAttendance(req: Request, res: Response): Promise<vo
         totalAttendees: eventId ? await db.eventTicket.count({
           where: { eventId, attended: true, status: { not: 'cancelled' } },
         }) : 0,
+        ...(eventId ? await getCheckedInTicketGuestCounts(db, eventId) : {}),
         serviceType: service?.type || service?.title || parsed.data.serviceType,
         notes: parsed.data.notes,
         digitalCheckInEnabled: true,
@@ -1976,6 +1990,12 @@ export async function scanMemberAttendanceQr(req: Request, res: Response): Promi
     include: { user: { select: { firstName: true, lastName: true, email: true, phone: true, memberType: true, gender: true, dateOfBirth: true } } },
   });
 
+  if (req.body?.preview === true) {
+    const eventDay = await previewQrAttendanceDay(attendance.eventId, `user:${member.id}`);
+    res.json({ success: true, data: existing ?? { attendanceId, user: member }, alreadyCheckedIn: Boolean(existing), eventDay });
+    return;
+  }
+
   if (existing) {
     const eventDay = await withQrAttendance(attendance.eventId, (_tx, recordDay) => recordDay(attendeeKey(existing)));
     res.json({ success: true, data: existing, alreadyCheckedIn: true, eventDay });
@@ -2087,6 +2107,11 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
       });
       return;
     }
+    if (parsed.data.preview) {
+      const eventDay = await previewQrAttendanceDay(ticket.eventId, attendeeKey(existingByTicket));
+      res.json({ success: true, data: existingByTicket, alreadyCheckedIn: true, eventDay });
+      return;
+    }
     const eventDay = await withQrAttendance(ticket.eventId, (_tx, recordDay) => recordDay(attendeeKey(existingByTicket)));
     res.json({ success: true, data: existingByTicket, alreadyCheckedIn: true, eventDay });
     return;
@@ -2095,6 +2120,21 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
   const matchedMember = ticket.userId
     ? ticket.user
     : await findLinkedMemberByContact(attendance, ticket.guestEmail, ticket.guestPhone);
+
+  if (parsed.data.preview) {
+    if (matchedMember?.id && !(await attendanceAcceptsChurch(attendance, matchedMember.churchId))) {
+      res.status(403).json({ success: false, message: 'Matched member belongs to a church not linked to this attendance' });
+      return;
+    }
+    const eventDay = await previewQrAttendanceDay(ticket.eventId, attendeeKey({ id: ticket.id, userId: matchedMember?.id, eventTicketId: ticket.id }));
+    res.json({ success: true, data: {
+      attendanceId, user: matchedMember, guestName: ticket.guestName, guestEmail: ticket.guestEmail,
+      guestPhone: ticket.guestPhone, guestGender: ticket.guestGender,
+      eventTicket: { id: ticket.id, ticketNumber: ticket.ticketNumber, categoryName: ticket.categoryName,
+        attendeeAffiliation: ticket.attendeeAffiliation, attendeeChurchName: ticket.attendeeChurchName, church: ticket.church },
+    }, alreadyCheckedIn: ticket.attended, eventDay });
+    return;
+  }
 
   if (matchedMember?.id) {
     if (!(await attendanceAcceptsChurch(attendance, matchedMember.churchId))) {
@@ -2152,7 +2192,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
       });
       await (tx.attendance as any).update({
         where: { id: attendanceId },
-        data: attendanceIncrementData(matchedMember.gender, ageBucketForMember(matchedMember), false, checkIn.count > 0),
+        data: attendanceIncrementData(checkIn.count || !ticket.guestGender ? matchedMember.gender : null, ageBucketForMember(matchedMember), false, checkIn.count > 0),
       });
       return { data: created, eventDay: await recordDay(attendeeKey(created)) };
     });
@@ -2174,6 +2214,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
         guestName: ticket.guestName,
         guestEmail: ticket.guestEmail,
         guestPhone: ticket.guestPhone,
+        guestGender: ticket.guestGender ?? null,
         checkInMethod: 'ticket_scan_guest',
       },
       include: {
@@ -2183,7 +2224,7 @@ export async function scanEventTicketAttendance(req: Request, res: Response): Pr
     });
     await (tx.attendance as any).update({
       where: { id: attendanceId },
-      data: attendanceIncrementData(null, null, true, checkIn.count > 0),
+      data: attendanceIncrementData(checkIn.count ? ticket.guestGender : null, null, true, checkIn.count > 0),
     });
     return { data: created, eventDay: await recordDay(attendeeKey(created)) };
   });

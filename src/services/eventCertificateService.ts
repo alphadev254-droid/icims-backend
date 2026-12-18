@@ -113,6 +113,21 @@ async function saveQrAttendanceDay(db: Prisma.TransactionClient, eventId: string
   return { day, status: existing?.present ? 'already_present' as const : 'marked_absent' as const };
 }
 
+export async function previewQrAttendanceDay(eventId: string | null | undefined, key: string) {
+  if (!eventId) return undefined;
+  const event = await prisma.event.findUnique({ where: { id: eventId }, include: certificateEventInclude });
+  const config = await prisma.eventCertificateConfig.findUnique({ where: { eventId }, select: { finalizedAt: true } });
+  if (!event || event.status === 'cancelled' || config?.finalizedAt) {
+    throw new TicketSaleError(409, 'This event is no longer accepting check-ins.');
+  }
+  const day = eventDayForInstant(event);
+  if (!certificateEventDays(event).includes(day) || new Date() >= scheduledEventEnd(event)) {
+    throw new TicketSaleError(422, 'Use manual attendance to correct an event day outside QR check-in hours.');
+  }
+  const existing = await prisma.eventAttendanceDay.findUnique({ where: { eventId_attendeeKey_day: { eventId, attendeeKey: key, day } } });
+  return { day, status: existing ? existing.present ? 'already_present' : 'marked_absent' : 'pending' };
+}
+
 export async function withQrAttendance<T>(
   eventId: string | null | undefined,
   action: (db: Prisma.TransactionClient, recordDay: (key: string) => Promise<Awaited<ReturnType<typeof saveQrAttendanceDay>> | undefined>) => Promise<T>,

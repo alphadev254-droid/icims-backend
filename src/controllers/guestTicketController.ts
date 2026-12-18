@@ -21,6 +21,7 @@ const guestTicketSchema = z.object({
   guestName: z.string().trim().min(1, 'Full name required').max(120).regex(/^[^\x00-\x1F\x7F]*$/),
   guestEmail: z.string().trim().max(191).email('Valid email required'),
   guestPhone: z.string().trim().max(40).regex(/^[+\d ().-]*$/).optional(),
+  guestGender: z.enum(['male', 'female', 'other'], { required_error: 'Select your gender.' }),
   categoryId: z.string().min(1).max(191).optional(),
   affiliation: ticketAffiliationSchema,
   quantity: z.number().int().positive().max(50).default(1),
@@ -208,7 +209,7 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
     return;
   }
 
-  const { eventId, guestName, guestEmail, guestPhone, quantity, categoryId, affiliation } = parsed.data;
+  const { eventId, guestName, guestEmail, guestPhone, guestGender, quantity, categoryId, affiliation } = parsed.data;
 
   const event = await prisma.event.findUnique({
     where: { id: eventId },
@@ -261,7 +262,7 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
 
   const { snapshot } = await resolveTicketCategory(prisma, eventId, categoryId);
   if (snapshot.unitPriceMinor === 0) {
-    await handleFreeGuestTicket({ event, categoryId, selectedChurch, guestName, guestEmail, guestPhone: guestPhone || null, attendeeAffiliation, quantity, traceId, res });
+    await handleFreeGuestTicket({ event, categoryId, selectedChurch, guestName, guestEmail, guestPhone: guestPhone || null, guestGender, attendeeAffiliation, quantity, traceId, res });
     return;
   }
 
@@ -306,6 +307,7 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
         guestName,
         guestEmail,
         guestPhone: guestPhone || null,
+        guestGender,
       }),
     };
   });
@@ -321,7 +323,7 @@ export async function initiateGuestTicketPurchase(req: Request, res: Response): 
 }
 
 async function handleFreeGuestTicket({
-  event, categoryId, selectedChurch, guestName, guestEmail, guestPhone, attendeeAffiliation, quantity, traceId, res,
+  event, categoryId, selectedChurch, guestName, guestEmail, guestPhone, guestGender, attendeeAffiliation, quantity, traceId, res,
 }: {
   event: any;
   categoryId?: string;
@@ -329,6 +331,7 @@ async function handleFreeGuestTicket({
   guestName: string;
   guestEmail: string;
   guestPhone: string | null;
+  guestGender: 'male' | 'female' | 'other';
   attendeeAffiliation: TicketAffiliation;
   quantity: number;
   traceId: string;
@@ -354,6 +357,7 @@ async function handleFreeGuestTicket({
       guestName,
       guestEmail,
       guestPhone,
+      guestGender,
       ...attendeeAffiliation,
     });
   });

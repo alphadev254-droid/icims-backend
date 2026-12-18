@@ -703,6 +703,7 @@ model EventTicket {
   guestName     String?
   guestEmail    String?
   guestPhone    String?
+  guestGender   String? @db.VarChar(16)
   attendeeAffiliation String? @db.VarChar(24)
   attendeeChurchId String?
   attendeeChurchName String? @db.VarChar(191)
