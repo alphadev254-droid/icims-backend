@@ -608,6 +608,8 @@ async function enrichAttendanceRecordsWithParticipantCounts(records: any[]) {
         guestEmail: true,
         guestPhone: true,
         guestFirstTime: true,
+        status: true,
+        eventTicket: { select: { attendeeAffiliation: true } },
         user: { select: { churchId: true } },
     },
   });
@@ -665,6 +667,7 @@ async function enrichAttendanceRecordsWithParticipantCounts(records: any[]) {
     const record = recordById.get(participant.attendanceId);
     const rowCounts = counts.get(participant.attendanceId);
     if (!record || !rowCounts) continue;
+    if (record.eventId && participant.status !== 'present') continue;
     rowCounts.checkedInParticipants += 1;
 
     if (participant.userId) {
@@ -683,7 +686,8 @@ async function enrichAttendanceRecordsWithParticipantCounts(records: any[]) {
       return ministryAdminId && memberMinistryId === ministryAdminId;
     });
 
-    if (matchedMinistryMember) rowCounts.ministryMemberGuests += 1;
+    const ticketMinistryMember = record.eventId && ['listed_member', 'ministry_member'].includes(participant.eventTicket?.attendeeAffiliation || '');
+    if (matchedMinistryMember || ticketMinistryMember) rowCounts.ministryMemberGuests += 1;
     else {
       rowCounts.trueVisitors += 1;
       if (participant.guestFirstTime) rowCounts.firstTimeVisitors += 1;
