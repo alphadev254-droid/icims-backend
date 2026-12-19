@@ -92,13 +92,25 @@ function parseSettings(json: string): unknown {
 
 export async function listEventAttendanceDays(req: Request, res: Response) {
   const event = await scopedEvent(req);
-  await requireEventCertificates(event);
-  const [checkIns, config] = await Promise.all([
-    prisma.eventAttendanceDay.findMany({ where: { eventId: event.id, present: true }, select: { attendeeKey: true, day: true } }),
+  const [recordedDays, config, participants] = await Promise.all([
+    prisma.eventAttendanceDay.findMany({ where: { eventId: event.id }, select: { attendeeKey: true, day: true, present: true } }),
     prisma.eventCertificateConfig.findUnique({ where: { eventId: event.id }, select: { enabled: true, finalizedAt: true } }),
+    prisma.attendanceParticipant.findMany({ where: { attendance: { eventId: event.id }, status: 'present' }, select: { id: true, userId: true, eventTicketId: true, checkedInAt: true } }),
   ]);
+  const days = certificateEventDays(event);
+  const recordedKeys = new Set(recordedDays.map(row => row.attendeeKey));
+  const checkIns = recordedDays.filter(row => row.present).map(({ attendeeKey, day }) => ({ attendeeKey, day }));
+  const inferred = new Set<string>();
+  for (const participant of participants) {
+    const key = attendeeKey(participant);
+    if (recordedKeys.has(key)) continue;
+    const day = days.length === 1 ? days[0] : eventDayForInstant(event, participant.checkedInAt);
+    if (!days.includes(day) || inferred.has(`${key}:${day}`)) continue;
+    inferred.add(`${key}:${day}`);
+    checkIns.push({ attendeeKey: key, day });
+  }
   res.json({ success: true, data: {
-    days: certificateEventDays(event), today: eventDayForInstant(event), checkIns, finalizedAt: config?.finalizedAt,
+    days, today: eventDayForInstant(event), checkIns, finalizedAt: config?.finalizedAt,
     certificateIssueAt: config?.enabled && !config.finalizedAt && event.publicationStatus === 'published'
       && event.status !== 'cancelled' && event.recordType !== 'scheduled_source' ? certificateIssueTime(event) : null,
   } });
@@ -106,7 +118,6 @@ export async function listEventAttendanceDays(req: Request, res: Response) {
 
 export async function saveEventAttendanceDay(req: Request, res: Response) {
   const event = await scopedEvent(req);
-  await requireEventCertificates(event);
   const parsed = z.object({ participantId: z.string().max(191).optional(), ticketId: z.string().max(191).optional(),
     day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), present: z.boolean() }).safeParse(req.body);
   if (!parsed.success || Boolean(parsed.data.participantId) === Boolean(parsed.data.ticketId)) throw new TicketSaleError(400, 'Select an attendee and event day.');
@@ -119,7 +130,7 @@ export async function saveEventAttendanceDay(req: Request, res: Response) {
     if (config?.finalizedAt) throw new TicketSaleError(409, 'Certificates for this event are finalized.');
     const participant = participantId ? await db.attendanceParticipant.findFirst({
       where: { id: participantId, attendance: { eventId: event.id }, status: 'present' },
-      select: { id: true, userId: true, eventTicketId: true },
+      select: { id: true, userId: true, eventTicketId: true, checkedInAt: true },
     }) : null;
     const ticket = ticketId ? await db.eventTicket.findFirst({
       where: { id: ticketId, eventId: event.id, attended: true, status: { in: ['confirmed', 'used'] } },
@@ -127,6 +138,13 @@ export async function saveEventAttendanceDay(req: Request, res: Response) {
     }) : null;
     if (!participant && !ticket) throw new TicketSaleError(404, 'Checked-in attendee not found.');
     const key = attendeeKey(participant ?? { id: ticket!.id, eventTicketId: ticket!.id, userId: ticket!.userId || ticket!.attendanceParticipants[0]?.userId });
+    if (participant && !await db.eventAttendanceDay.findFirst({ where: { eventId: event.id, attendeeKey: key }, select: { attendeeKey: true } })) {
+      const eventDays = certificateEventDays(event);
+      const originalDay = eventDays.length === 1 ? eventDays[0] : eventDayForInstant(event, participant.checkedInAt);
+      if (originalDay && originalDay !== day && eventDays.includes(originalDay)) {
+        await saveAttendanceDay(db, event.id, key, originalDay, true);
+      }
+    }
     await saveAttendanceDay(db, event.id, key, day, present);
   });
   res.json({ success: true });

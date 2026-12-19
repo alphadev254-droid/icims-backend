@@ -173,11 +173,13 @@ export async function generateAttendanceEntryLink(req: Request, res: Response): 
     return;
   }
 
-  const existing = attendance.sharedAccessLink?.type === 'attendance' ? attendance.sharedAccessLink : null;
   const hashedCode = (accessCode && String(accessCode).trim()) ? await bcrypt.hash(String(accessCode), 10) : null;
-  const token = existing?.token || crypto.randomBytes(12).toString('hex');
 
   const link = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM attendance WHERE id = ${attendanceId} FOR UPDATE`;
+    const current = await tx.attendance.findUnique({ where: { id: attendanceId }, include: { sharedAccessLink: true } });
+    if (!current) throw new TicketSaleError(404, 'Attendance record not found');
+    const existing = current.sharedAccessLink?.type === 'attendance' ? current.sharedAccessLink : null;
     const saved = existing
       ? await tx.sharedAccessLink.update({
           where: { id: existing.id },
@@ -191,7 +193,7 @@ export async function generateAttendanceEntryLink(req: Request, res: Response): 
         })
       : await tx.sharedAccessLink.create({
           data: {
-            token,
+            token: crypto.randomBytes(12).toString('hex'),
             type: 'attendance',
             churchId: attendance.churchId,
             serviceType: attendance.serviceType,
@@ -213,7 +215,7 @@ export async function generateAttendanceEntryLink(req: Request, res: Response): 
   const protocol = origin.includes('localhost') || origin.includes('127.0.0.1') ? 'http' : 'https';
   const baseUrl = origin.startsWith('http') ? origin : `${protocol}://${origin}`;
 
-  res.status(existing ? 200 : 201).json({
+  res.status(attendance.sharedAccessLink ? 200 : 201).json({
     success: true,
     data: {
       id: link.id,
@@ -261,7 +263,7 @@ export async function generateAttendanceScannerLink(req: Request, res: Response)
 
   const attendance = await prisma.attendance.findUnique({
     where: { id: attendanceId },
-    include: { sharedAccessLink: true, church: { select: { id: true, name: true } } },
+    include: { scannerAccessLink: true, church: { select: { id: true, name: true } } },
   });
   if (!attendance) {
     res.status(404).json({ success: false, message: 'Attendance not found' });
@@ -281,11 +283,13 @@ export async function generateAttendanceScannerLink(req: Request, res: Response)
     return;
   }
 
-  const existing = attendance.sharedAccessLink?.type === 'attendance_scanner' ? attendance.sharedAccessLink : null;
   const hashedCode = (accessCode && String(accessCode).trim()) ? await bcrypt.hash(String(accessCode), 10) : null;
-  const token = existing?.token || crypto.randomBytes(12).toString('hex');
 
   const link = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM attendance WHERE id = ${attendanceId} FOR UPDATE`;
+    const current = await tx.attendance.findUnique({ where: { id: attendanceId }, include: { scannerAccessLink: true } });
+    if (!current) throw new TicketSaleError(404, 'Attendance record not found');
+    const existing = current.scannerAccessLink?.type === 'attendance_scanner' ? current.scannerAccessLink : null;
     const saved = existing
       ? await tx.sharedAccessLink.update({
           where: { id: existing.id },
@@ -299,7 +303,7 @@ export async function generateAttendanceScannerLink(req: Request, res: Response)
         })
       : await tx.sharedAccessLink.create({
           data: {
-            token,
+            token: crypto.randomBytes(12).toString('hex'),
             type: 'attendance_scanner',
             churchId: attendance.churchId,
             serviceType: attendance.serviceType,
@@ -312,7 +316,7 @@ export async function generateAttendanceScannerLink(req: Request, res: Response)
         });
 
     if (!existing) {
-      await tx.attendance.update({ where: { id: attendanceId }, data: { sharedAccessLinkId: saved.id } });
+      await tx.attendance.update({ where: { id: attendanceId }, data: { scannerAccessLinkId: saved.id } });
     }
     return saved;
   });
@@ -321,7 +325,7 @@ export async function generateAttendanceScannerLink(req: Request, res: Response)
   const protocol = origin.includes('localhost') || origin.includes('127.0.0.1') ? 'http' : 'https';
   const baseUrl = origin.startsWith('http') ? origin : `${protocol}://${origin}`;
 
-  res.status(existing ? 200 : 201).json({
+  res.status(attendance.scannerAccessLink ? 200 : 201).json({
     success: true,
     data: {
       id: link.id,
@@ -360,6 +364,7 @@ export async function getMyLinks(req: Request, res: Response): Promise<void> {
       lastUsedAt: true,
       createdAt: true,
       attendance: { select: { eventId: true } },
+      scannerAttendance: { select: { eventId: true } },
       church: {
         select: {
           id: true,
@@ -394,9 +399,10 @@ export async function getMyLinks(req: Request, res: Response): Promise<void> {
     baseUrl = 'http://localhost:5173';
   }
 
-  const data = links.map(l => ({
+  const data = links.map(({ scannerAttendance, ...l }) => ({
     ...l,
-    url: `${baseUrl}/attendance/enter/${l.token}`,
+    attendance: l.type === 'attendance_scanner' ? scannerAttendance : l.attendance,
+    url: `${baseUrl}/attendance/${l.type === 'attendance_scanner' ? 'scan' : 'enter'}/${l.token}`,
   }));
 
   res.json({ success: true, data });
@@ -454,6 +460,7 @@ export async function validateLink(req: Request, res: Response): Promise<void> {
       useCount: true,
       usageLimit: true,
       accessCode: true,
+      scannerAttendance: { select: { id: true }, take: 1 },
       church: { select: { id: true, name: true } },
     },
   });
@@ -465,6 +472,11 @@ export async function validateLink(req: Request, res: Response): Promise<void> {
 
   if (!link.isActive) {
     res.status(410).json({ success: false, message: 'Link has been revoked', valid: false });
+    return;
+  }
+
+  if (link.type === 'attendance_scanner' && !link.scannerAttendance.length) {
+    res.status(410).json({ success: false, valid: false, message: 'This scanner link is no longer linked to an attendance record. Ask the organizer for a current link.' });
     return;
   }
 
@@ -590,6 +602,11 @@ export async function submitAttendance(req: Request, res: Response): Promise<voi
 
   if (!link) {
     res.status(404).json({ success: false, message: 'Link not found' });
+    return;
+  }
+
+  if (link.type !== 'attendance') {
+    res.status(400).json({ success: false, message: 'This link is for scanning attendees.' });
     return;
   }
 
@@ -816,7 +833,7 @@ async function getScannerAttendanceContext(token: string, accessCode?: string) {
   if (link.type !== 'attendance_scanner') return { error: { status: 400, message: 'This is not a scanner link' } };
   const codeOk = await verifyCodeIfNeeded(link, accessCode);
   if (!codeOk) return { error: { status: 401, message: 'Access code is required' } };
-  const attendance = await prisma.attendance.findFirst({ where: { sharedAccessLinkId: link.id } });
+  const attendance = await prisma.attendance.findFirst({ where: { scannerAccessLinkId: link.id } });
   if (!attendance) return { error: { status: 404, message: 'Attendance record not found' } };
   return { link, attendance };
 }
@@ -1180,9 +1197,9 @@ export async function verifyLinkCode(req: Request, res: Response): Promise<void>
     return;
   }
 
-  const link = await prisma.sharedAccessLink.findUnique({ where: { token } });
-  if (!link) {
-    res.status(404).json({ success: false, message: 'Link not found' });
+  const { link, error } = await verifyLink(token);
+  if (error) {
+    res.status(error.status).json({ success: false, valid: false, message: error.message });
     return;
   }
 

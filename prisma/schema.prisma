@@ -969,6 +969,7 @@ model Attendance {
   newConverts           Int       @default(0)
   serviceType           String    @default("Sunday Service")
   sharedAccessLinkId    String?
+  scannerAccessLinkId   String?
   notes                 String?   @db.Text
   createdAt             DateTime  @default(now())
   digitalCheckInEnabled Boolean   @default(false)
@@ -980,11 +981,13 @@ model Attendance {
 
   church           Church                  @relation(fields: [churchId], references: [id])
   service          Service?                @relation(fields: [serviceId], references: [id], onDelete: SetNull)
-  sharedAccessLink SharedAccessLink?       @relation(fields: [sharedAccessLinkId], references: [id], onDelete: SetNull)
+  sharedAccessLink SharedAccessLink?       @relation("AttendanceEntryLink", fields: [sharedAccessLinkId], references: [id], onDelete: SetNull)
+  scannerAccessLink SharedAccessLink?      @relation("AttendanceScannerLink", fields: [scannerAccessLinkId], references: [id], onDelete: SetNull)
   participants     AttendanceParticipant[]
 
   @@index([churchId, date])
   @@index([sharedAccessLinkId])
+  @@index([scannerAccessLinkId])
   @@index([qrStatus])
   @@map("attendance")
 }
@@ -1059,7 +1062,8 @@ model SharedAccessLink {
   // Relations
   church     Church       @relation(fields: [churchId], references: [id])
   creator    User         @relation(fields: [createdBy], references: [id], onDelete: Cascade)
-  attendance Attendance[]
+  attendance Attendance[] @relation("AttendanceEntryLink")
+  scannerAttendance Attendance[] @relation("AttendanceScannerLink")
 
   @@index([token])
   @@index([churchId])

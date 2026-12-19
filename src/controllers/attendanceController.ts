@@ -118,6 +118,8 @@ const attendanceListSelect = {
   qrActiveFrom: true,
   qrActiveUntil: true,
   qrRegeneratedAt: true,
+  sharedAccessLink: { select: { id: true, token: true, type: true, validFrom: true, expiresAt: true, usageLimit: true, isActive: true } },
+  scannerAccessLink: { select: { id: true, token: true, type: true, validFrom: true, expiresAt: true, usageLimit: true, isActive: true } },
   church: { select: { id: true, name: true, ministryAdminId: true } },
   _count: { select: { participants: true } },
 } satisfies Prisma.AttendanceSelect;
@@ -819,7 +821,7 @@ export async function getAttendance(req: Request, res: Response): Promise<void> 
   const [records, total, ticketHistory] = await Promise.all([
     prisma.attendance.findMany({
       where: whereClause,
-      select: attendanceListSelect,
+      select: { ...attendanceListSelect, sharedAccessLink: req.user?.permissions?.includes('attendance:update') ? attendanceListSelect.sharedAccessLink : false, scannerAccessLink: req.user?.permissions?.includes('attendance:update') ? attendanceListSelect.scannerAccessLink : false },
       orderBy: [{ date: 'desc' }, { id: 'desc' }],
       skip: (page - 1) * limit,
       take: limit,
@@ -1146,7 +1148,7 @@ export async function getAttendanceById(req: Request, res: Response): Promise<vo
 
   const record = await (prisma.attendance as any).findUnique({
     where: { id },
-    select: attendanceListSelect,
+    select: { ...attendanceListSelect, sharedAccessLink: req.user?.permissions?.includes('attendance:update') ? attendanceListSelect.sharedAccessLink : false, scannerAccessLink: req.user?.permissions?.includes('attendance:update') ? attendanceListSelect.scannerAccessLink : false },
   });
   const event = record?.eventId ? await prisma.event.findUnique({
     where: { id: record.eventId }, select: { id: true, title: true, requiresTicket: true },

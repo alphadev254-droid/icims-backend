@@ -30,8 +30,8 @@ const protectedRouter = Router();
 protectedRouter.use(authenticate);
 
 protectedRouter.post('/generate', generateLink);
-protectedRouter.post('/attendance/:attendanceId/scanner-link', authorizePermission('attendance:update'), generateAttendanceScannerLink);
-protectedRouter.post('/attendance/:attendanceId/entry-link', generateAttendanceEntryLink);
+protectedRouter.post('/attendance/:attendanceId/scanner-link', authorizePermission('attendance:update'), asyncRoute(generateAttendanceScannerLink));
+protectedRouter.post('/attendance/:attendanceId/entry-link', authorizePermission('attendance:update'), asyncRoute(generateAttendanceEntryLink));
 protectedRouter.get('/my-links', getMyLinks);
 protectedRouter.delete('/:id/revoke', revokeLink);
 protectedRouter.delete('/:id/delete', deleteLink);
