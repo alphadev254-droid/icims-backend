@@ -94,7 +94,7 @@ export async function listEventAttendanceDays(req: Request, res: Response) {
   const event = await scopedEvent(req);
   const [recordedDays, config, participants] = await Promise.all([
     prisma.eventAttendanceDay.findMany({ where: { eventId: event.id }, select: { attendeeKey: true, day: true, present: true, checkedInAt: true } }),
-    prisma.eventCertificateConfig.findUnique({ where: { eventId: event.id }, select: { enabled: true, finalizedAt: true } }),
+    prisma.eventCertificateConfig.findUnique({ where: { eventId: event.id }, select: { enabled: true, finalizedAt: true, eligibility: true, minimumDays: true } }),
     prisma.attendanceParticipant.findMany({ where: { attendance: { eventId: event.id }, status: 'present' }, select: { id: true, userId: true, eventTicketId: true, checkedInAt: true } }),
   ]);
   const days = certificateEventDays(event);
@@ -117,6 +117,7 @@ export async function listEventAttendanceDays(req: Request, res: Response) {
   }
   res.json({ success: true, data: {
     days, today: eventDayForInstant(event), checkIns, finalizedAt: config?.finalizedAt,
+    certificateEligibility: config?.enabled ? { requiredDays: config.eligibility === 'all' ? days.length : config.eligibility === 'minimum' ? config.minimumDays : 1 } : null,
     certificateIssueAt: config?.enabled && !config.finalizedAt && event.publicationStatus === 'published'
       && event.status !== 'cancelled' && event.recordType !== 'scheduled_source' ? certificateIssueTime(event) : null,
   } });

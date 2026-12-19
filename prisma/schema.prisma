@@ -1024,6 +1024,7 @@ model AttendanceParticipant {
   invitedByUser User?        @relation("AttendanceParticipantInviter", fields: [invitedByUserId], references: [id], onDelete: SetNull)
 
   @@unique([attendanceId, userId])
+  @@index([attendanceId, checkedInAt, id], map: "attendance_participants_page_idx")
   @@index([attendanceId])
   @@index([sourceChurchId])
   @@index([userId])

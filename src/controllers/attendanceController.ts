@@ -1336,7 +1336,7 @@ export async function getAttendanceParticipants(req: Request, res: Response): Pr
   }
 
   const page = Math.max(1, parseInt(req.query.page as string) || 1);
-  const limit = Math.min(parseInt(req.query.limit as string) || 50, 1000);
+  const limit = Math.max(1, Math.min(parseInt(req.query.limit as string) || 50, 1000));
   const skip = (page - 1) * limit;
   const participantType = String(req.query.participantType || 'all');
   const validParticipantTypes = new Set(['all', 'visitors', 'ministry_member_guests', 'new_converts']);
@@ -1358,7 +1358,9 @@ export async function getAttendanceParticipants(req: Request, res: Response): Pr
   }
 
   const participantDelegate = (prisma as any).attendanceParticipant;
-  const participants = await participantDelegate.findMany({
+  // These filters depend on contact matching, so apply their pagination after enrichment.
+  const filterAfterMatching = participantType === 'visitors' || participantType === 'ministry_member_guests';
+  const [participants, databaseTotal] = await Promise.all([participantDelegate.findMany({
     where: participantWhere,
     include: {
       user: {
@@ -1378,8 +1380,9 @@ export async function getAttendanceParticipants(req: Request, res: Response): Pr
       invitedByUser: { select: { id: true, firstName: true, lastName: true, email: true, phone: true } },
       eventTicket: { select: attendanceTicketSelect },
     },
-    orderBy: { checkedInAt: 'desc' },
-  });
+    orderBy: [{ checkedInAt: 'desc' }, { id: 'desc' }],
+    ...(!filterAfterMatching ? { skip, take: limit } : {}),
+  }), filterAfterMatching ? Promise.resolve(0) : participantDelegate.count({ where: participantWhere })]);
 
   const attendanceMinistryId = access.record.church?.ministryAdminId;
   const guestEmails = participants
@@ -1465,8 +1468,8 @@ export async function getAttendanceParticipants(req: Request, res: Response): Pr
     }
     return true;
   });
-  const total = filteredParticipants.length;
-  const pagedParticipants = filteredParticipants.slice(skip, skip + limit);
+  const total = filterAfterMatching ? filteredParticipants.length : databaseTotal;
+  const pagedParticipants = filterAfterMatching ? filteredParticipants.slice(skip, skip + limit) : filteredParticipants;
 
   res.json({ success: true, data: pagedParticipants, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } });
 }
