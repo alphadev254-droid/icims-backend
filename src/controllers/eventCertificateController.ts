@@ -93,13 +93,19 @@ function parseSettings(json: string): unknown {
 export async function listEventAttendanceDays(req: Request, res: Response) {
   const event = await scopedEvent(req);
   const [recordedDays, config, participants] = await Promise.all([
-    prisma.eventAttendanceDay.findMany({ where: { eventId: event.id }, select: { attendeeKey: true, day: true, present: true } }),
+    prisma.eventAttendanceDay.findMany({ where: { eventId: event.id }, select: { attendeeKey: true, day: true, present: true, checkedInAt: true } }),
     prisma.eventCertificateConfig.findUnique({ where: { eventId: event.id }, select: { enabled: true, finalizedAt: true } }),
     prisma.attendanceParticipant.findMany({ where: { attendance: { eventId: event.id }, status: 'present' }, select: { id: true, userId: true, eventTicketId: true, checkedInAt: true } }),
   ]);
   const days = certificateEventDays(event);
   const recordedKeys = new Set(recordedDays.map(row => row.attendeeKey));
-  const checkIns = recordedDays.filter(row => row.present).map(({ attendeeKey, day }) => ({ attendeeKey, day }));
+  const historicalTimes = new Map<string, Date>();
+  for (const participant of participants) {
+    const key = `${attendeeKey(participant)}:${eventDayForInstant(event, participant.checkedInAt)}`;
+    const previous = historicalTimes.get(key);
+    if (!previous || participant.checkedInAt < previous) historicalTimes.set(key, participant.checkedInAt);
+  }
+  const checkIns = recordedDays.filter(row => row.present).map(({ attendeeKey, day, checkedInAt }) => ({ attendeeKey, day, checkedInAt: checkedInAt || historicalTimes.get(`${attendeeKey}:${day}`) || null }));
   const inferred = new Set<string>();
   for (const participant of participants) {
     const key = attendeeKey(participant);
@@ -107,7 +113,7 @@ export async function listEventAttendanceDays(req: Request, res: Response) {
     const day = days.length === 1 ? days[0] : eventDayForInstant(event, participant.checkedInAt);
     if (!days.includes(day) || inferred.has(`${key}:${day}`)) continue;
     inferred.add(`${key}:${day}`);
-    checkIns.push({ attendeeKey: key, day });
+    checkIns.push({ attendeeKey: key, day, checkedInAt: historicalTimes.get(`${key}:${day}`) || null });
   }
   res.json({ success: true, data: {
     days, today: eventDayForInstant(event), checkIns, finalizedAt: config?.finalizedAt,
@@ -142,7 +148,7 @@ export async function saveEventAttendanceDay(req: Request, res: Response) {
       const eventDays = certificateEventDays(event);
       const originalDay = eventDays.length === 1 ? eventDays[0] : eventDayForInstant(event, participant.checkedInAt);
       if (originalDay && originalDay !== day && eventDays.includes(originalDay)) {
-        await saveAttendanceDay(db, event.id, key, originalDay, true);
+        await saveAttendanceDay(db, event.id, key, originalDay, true, participant.checkedInAt);
       }
     }
     await saveAttendanceDay(db, event.id, key, day, present);

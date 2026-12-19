@@ -60,12 +60,14 @@ export function attendeeKey(attendee: { id: string; userId?: string | null; even
   return attendee.userId ? `user:${attendee.userId}` : attendee.eventTicketId ? `ticket:${attendee.eventTicketId}` : `participant:${attendee.id}`;
 }
 
-export function saveAttendanceDay(db: Prisma.TransactionClient, eventId: string, key: string, day: string, present: boolean) {
+export async function saveAttendanceDay(db: Prisma.TransactionClient, eventId: string, key: string, day: string, present: boolean, checkedInAt = new Date()) {
   const row = { eventId, attendeeKey: key, day };
+  const existing = await db.eventAttendanceDay.findUnique({ where: { eventId_attendeeKey_day: row } });
+  if (existing?.present && present) return existing;
   return db.eventAttendanceDay.upsert({
     where: { eventId_attendeeKey_day: row },
-    create: { ...row, present },
-    update: { present },
+    create: { ...row, present, checkedInAt: present ? checkedInAt : null },
+    update: { present, checkedInAt: present ? checkedInAt : null },
   });
 }
 
@@ -107,7 +109,7 @@ export async function recordCurrentEventDay(eventId: string, key: string) {
 async function saveQrAttendanceDay(db: Prisma.TransactionClient, eventId: string, attendeeKey: string, day: string) {
   const row = { eventId, attendeeKey, day };
   // A repeat scan must preserve an explicit staff correction for this day.
-  const result = await db.eventAttendanceDay.createMany({ data: [row], skipDuplicates: true });
+  const result = await db.eventAttendanceDay.createMany({ data: [{ ...row, checkedInAt: new Date() }], skipDuplicates: true });
   if (result.count) return { day, status: 'recorded' as const };
   const existing = await db.eventAttendanceDay.findUnique({ where: { eventId_attendeeKey_day: row } });
   return { day, status: existing?.present ? 'already_present' as const : 'marked_absent' as const };
@@ -267,7 +269,7 @@ export async function eligibleCertificateRecipients(db: Prisma.TransactionClient
     }),
     db.eventAttendanceDay.findMany({ where: { eventId: event.id, day: { in: days } } }),
   ]);
-  const roster = new Map<string, { userId: string | null; name: string; email: string | null; checkedInAt: Date }>();
+  const roster = new Map<string, { userId: string | null; name: string; email: string | null; checkedInAt: Date; recordedAt: Date | null }>();
   for (const person of [
     ...participants.filter(person => person.eventTicket?.status !== 'cancelled'),
     ...tickets.filter(ticket => !ticket.attendanceParticipants.length).map(ticket => ({ ...ticket, eventTicketId: ticket.id })),
@@ -276,6 +278,7 @@ export async function eligibleCertificateRecipients(db: Prisma.TransactionClient
     if (name) roster.set(attendeeKey(person), {
       name, email: person.user?.email || person.guestEmail, userId: person.userId,
       checkedInAt: 'checkedInAt' in person ? person.checkedInAt : person.attendedAt ?? event.date,
+      recordedAt: 'checkedInAt' in person ? person.checkedInAt : person.attendedAt,
     });
   }
   const dayCounts = new Map<string, number>();
@@ -287,7 +290,7 @@ export async function eligibleCertificateRecipients(db: Prisma.TransactionClient
   const inferredAttendance = [...roster].flatMap(([key, person]) => {
     if (recordedAttendees.has(key)) return [];
     const day = days.length === 1 ? days[0] : eventDayForInstant(event, person.checkedInAt);
-    return days.includes(day) ? [{ eventId: event.id, attendeeKey: key, day }] : [];
+    return days.includes(day) ? [{ eventId: event.id, attendeeKey: key, day, checkedInAt: person.recordedAt }] : [];
   });
   if (inferredAttendance.length) {
     if (persistInferred) await db.eventAttendanceDay.createMany({ data: inferredAttendance, skipDuplicates: true });
